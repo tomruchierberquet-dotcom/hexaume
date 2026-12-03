@@ -1,0 +1,1406 @@
+/* TileCombat — moteur de jeu (sans DOM) */
+const TC = (() => {
+'use strict';
+const CFG = {
+  CYCLE: 10, START_TROOPS: 10, START_W: 5, START_S: 5, SPAWN_TIME: 15,
+  MIN_CAPTURE: 5, CAPTURE_COST: 5, HEX_TIME: 3.0, NEUTRAL_CAPTURE: 2.5,
+  BATTLE_BASE: 0.6, BATTLE_K: 0.045, MIN_BATTLE: 2.5, MIN_BATTLE_PROT: 7, DEMOLISH: 8, MAX_ORDERS: 5, MAX_ATTACKS: 2, TRAITOR_TIME: 90, TRAITOR_MALUS: 0.7,
+  MAX_LVL: 10, WIN_SHARE: 0.6, CRUSH_MAX: 5,
+  SPAWN_DIST: 2, CAP_BASE: 10, CAP_WHEAT: 10, MIN_GARRISON: 0, // capacité d'armée = 10 + 10 par blé produit /10 s
+  GOLEM_POW: 25, GOLEM_ATK: 6, GOLEM_POP: 5, GOLEM_STONE: 10, GOLEM_LVL: 10, // golem : 25 points de vie (défense) mais frappe comme 6
+  GOLD_KILL: 0.15, // pièces d'or par soldat ennemi tué (au combat ou par une tour)
+  MAGE_LVL: 8, MAGE_POW: 12, MAGE_ATK: 60, MAGE_GOLD: 30, MAGE_WHEAT: 50, // magicien : 12 points de vie mais frappe comme 60 ; acheté un à un à l'usine à sorts, compté parmi les golems (5 places)
+  LANCER_LVL: 5, LANCER_POW: 2, LANCER_STONE: 1, // lanciers : 1 place comme un soldat, mais combattent comme 2
+};
+const HEX = 40, SQ3 = Math.sqrt(3);
+const DIRS = [[1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1], [1, -1]];
+const TERRAIN = { plaine: 'Prairie', ble: 'Champ de blé', pierre: 'Roche', eau: 'Eau' };
+const BIOME = { prairie: 'Prairie', desert: 'Désert', neige: 'Neige' };
+const terrainName = t => t.type === 'plaine' ? BIOME[t.biome || 'prairie'] : TERRAIN[t.type];
+const BLD = {
+  hq:       { name: 'QG',       up: { w: 0, s: 20 }, g: 1.35 },
+  mill:     { name: 'Moulin',   on: ['ble'],    cost: { w: 0, s: 5 },   up: { w: 12, s: 0 }, g: 1.35, time: 12 }, // les moulins s'améliorent avec du blé
+  quarry:   { name: 'Carrière', on: ['pierre'], cost: { w: 0, s: 5 },   up: { w: 0, s: 10 }, g: 1.35, time: 12 },
+  bastion:  { name: 'Bastion',  on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 5 },   up: { w: 0, s: 10 }, g: 1.35, time: 20 },
+  tower:    { name: 'Tour',     on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 8 },   up: { w: 0, s: 10 }, g: 1.35, time: 20 },
+  arcane:   { name: 'Usine à sorts', on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 90 }, up: { w: 0, s: 30 }, g: 1.35, time: 45 },
+  barracks: { name: 'Caserne',  on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 20 }, up: { w: 0, s: 12 }, g: 1.35, time: 25 },
+  port:     { name: 'Port',     on: ['plaine', 'ble', 'pierre'], coast: true, cost: { w: 0, s: 10 }, up: { w: 0, s: 10 }, g: 1.35 },
+};
+// sorts : achetés en pièces d'or ; débloqués par le niveau de la meilleure usine à sorts
+const SPELL = {
+  burn:   { name: 'Terre brûlée', lvl: 1,  cost: 5, wheat: 25,  cd: 25, r: 1, dur: 30, slow: 0.4, dps: 0.6, range: 99, desc: 'ralentit et brûle les ennemis dans la zone' },
+  bolt:   { name: 'Foudre',       lvl: 5,  cost: 20, wheat: 30, cd: 35, range: 99, desc: 'tue la moitié de l’armée d’une tuile ennemie' },
+  plasma: { name: 'Plasma',       lvl: 10, cost: 50, wheat: 0, cd: 60, range: 99, desc: 'détruit un bâtiment ennemi (sauf QG) et les troupes qui s’y trouvent', delay: 0.6 },
+  atomic: { name: 'I am atomic',  lvl: 10, cost: 200, wheat: 0, cd: 0, range: 99, desc: 'explosion nucléaire : tout est détruit sur 7 tuiles, sauf les QG', delay: 0.4 },
+};
+const FX = {
+  hqProd: L => 1,
+  hqDef: L => 1.5,
+  hqCap: L => 10,
+  tile: 0.5,
+  mill: L => 1 + 0.75 * (L - 1),
+  quarry: L => 0.75 + 0.5 * (L - 1),
+  port: L => 1 + 0.25 * (L - 1),
+  barracks: L => 1 + 0.7 * (L - 1),
+  bastionDef: L => 1.4 + 0.09 * (L - 1),
+  bastionZone: L => L >= 7 ? 2 : 1,
+  bastionGuard: L => 8 + 3 * (L - 1),
+  wallDef: L => 1.15 + 0.03 * (L - 1) + (L >= 5 ? 0.1 : 0) + (L >= 10 ? 0.15 : 0), // paliers aux niveaux 5 et 10
+  // tour : archers (1-4), canon (5-9), mage (10) ; tire sur les ennemis en marche ou à l'assaut dans sa portée
+  // caserne : soldats (niv. 1-4), puis uniquement des lanciers (5-9), puis uniquement des golems (10)
+  barracksKind: L => L >= CFG.GOLEM_LVL ? 'golem' : L >= CFG.LANCER_LVL ? 'lancer' : 'soldat',
+  lancers: L => L >= CFG.LANCER_LVL && L < CFG.GOLEM_LVL ? 2 + 0.35 * (L - CFG.LANCER_LVL) : 0,
+  towerKind: L => L >= 10 ? 'mage' : L >= 5 ? 'canon' : 'archer',
+  towerRange: L => L >= 10 ? 3 : 2,
+  towerReload: L => L >= 10 ? 2.5 : L >= 5 ? 3.5 : 2,
+  towerDmg: L => L >= 10 ? 6 : L >= 5 ? 2.5 + 0.5 * (L - 5) : 1 + 0.25 * (L - 1),
+  towerTargets: L => L >= 10 ? 2 : 1,
+};
+const DIFF = {
+  facile:    { think: 2.6, aggro: 300, margin: 1.6,  sends: 2, econ: 0.55, keep: 0.5 },
+  normal:    { think: 1.6, aggro: 150, margin: 1.3,  sends: 3, econ: 0.85, keep: 0.35 },
+  difficile: { think: 1.0, aggro: 70,  margin: 1.12, sends: 5, econ: 1,    keep: 0.3 },
+};
+const COLORS = ['#3b82f6', '#ef4444', '#a855f7', '#f97316', '#ec4899', '#06b6d4', '#facc15', '#334155'];
+const BOT_NAMES = ['Valdoria', 'Kessarie', 'Morvane', 'Ostrelie', 'Brisemont', 'Calderra', 'Nordheim', 'Sylvanor', 'Aurelia'];
+
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const hexDist = (a, b) => (Math.abs(a.q - b.q) + Math.abs(a.q + a.r - b.q - b.r) + Math.abs(a.r - b.r)) / 2;
+
+/* ---------- Carte ---------- */
+function landConnected(tiles) {
+  let start = -1, total = 0;
+  for (const t of tiles) if (t.type !== 'eau') { total++; if (start < 0) start = t.id; }
+  if (start < 0) return true;
+  const seen = new Uint8Array(tiles.length), st = [start]; seen[start] = 1; let n = 0;
+  while (st.length) {
+    const id = st.pop(); n++;
+    for (const j of tiles[id].nb) if (!seen[j] && tiles[j].type !== 'eau') { seen[j] = 1; st.push(j); }
+  }
+  return n === total;
+}
+function tryWater(tiles, t) {
+  if (t.type === 'eau') return false;
+  const prev = t.type; t.type = 'eau';
+  if (landConnected(tiles)) return true;
+  t.type = prev; return false;
+}
+
+function genMap(radius, seed) {
+  const R = rng(seed);
+  const tiles = [], idx = new Map();
+  for (let q = -radius; q <= radius; q++) {
+    for (let r = Math.max(-radius, -q - radius); r <= Math.min(radius, -q + radius); r++) {
+      tiles.push({ id: tiles.length, q, r, x: HEX * SQ3 * (q + r / 2), y: HEX * 1.5 * r, type: 'plaine',
+        owner: -1, troops: 0, lancers: 0, golems: 0, mages: 0, hurt: 0, tf: 0, lf: 0, b: null, siege: null, n6: null, nb: null, shade: R() });
+      idx.set(q + ',' + r, tiles.length - 1);
+    }
+  }
+  for (const t of tiles) {
+    t.n6 = DIRS.map(([dq, dr]) => { const j = idx.get((t.q + dq) + ',' + (t.r + dr)); return j === undefined ? -1 : j; });
+    t.nb = t.n6.filter(j => j >= 0);
+  }
+  // bruit lissé → côte irrégulière
+  let n = tiles.map(() => R());
+  for (let k = 0; k < 3; k++) n = tiles.map(t => { let s = n[t.id], c = 1; for (const j of t.nb) { s += n[j]; c++; } return s / c; });
+  let mn = Infinity, mx = -Infinity;
+  for (const v of n) { mn = Math.min(mn, v); mx = Math.max(mx, v); }
+  n = n.map(v => (v - mn) / (mx - mn || 1));
+  const O = { q: 0, r: 0 };
+  for (const t of tiles) {
+    const d = hexDist(t, O) / radius;
+    t.type = (d >= 1 || d + (n[t.id] - 0.5) * 0.7 > 0.95) ? 'eau' : 'plaine';
+  }
+  // plus grande île uniquement
+  const comp = new Int32Array(tiles.length).fill(-1); let best = -1, bestSize = 0, ci = 0;
+  for (const t of tiles) {
+    if (t.type === 'eau' || comp[t.id] >= 0) continue;
+    const st = [t.id]; comp[t.id] = ci; let size = 0;
+    while (st.length) { const id = st.pop(); size++; for (const j of tiles[id].nb) if (tiles[j].type !== 'eau' && comp[j] < 0) { comp[j] = ci; st.push(j); } }
+    if (size > bestSize) { bestSize = size; best = ci; }
+    ci++;
+  }
+  for (const t of tiles) if (t.type !== 'eau' && comp[t.id] !== best) t.type = 'eau';
+
+  // ressources dispersées : pas de gros amas, et du blé comme de la pierre à portée de chaque tuile
+  let land = tiles.filter(t => t.type !== 'eau');
+  for (const t of land) t.type = 'plaine';
+  const order = shuffle(land.slice(), R);
+  const near = (t, type, d) => tiles.some(u => u.type === type && hexDist(u, t) <= d);
+  // petits groupes possibles (3 cases au plus), mais moins probables qu'une case isolée
+  const clump = (t, type) => { const seen = new Set([t.id]), st = [t.id]; while (st.length) { for (const j of tiles[st.pop()].nb) if (!seen.has(j) && tiles[j].type === type) { seen.add(j); st.push(j); } } return seen.size; };
+  const ok = (t, type) => { if (!t.nb.some(j => tiles[j].type === type)) return true; t.type = type; const n = clump(t, type); t.type = 'plaine'; return n <= 3 && R() < 0.3; };
+  for (const t of order) {
+    const x = R();
+    if (x < 0.15 && ok(t, 'ble')) t.type = 'ble';
+    else if (x < 0.27 && ok(t, 'pierre')) t.type = 'pierre';
+  }
+  for (const type of ['ble', 'pierre']) for (const t of order) {
+    if (t.type !== 'plaine' || near(t, type, 2)) continue;
+    const c = t.nb.map(j => tiles[j]).find(u => u.type === 'plaine' && !u.nb.some(k => tiles[k].type === type));
+    (c || t).type = type;
+  }
+  // biomes des tuiles sans ressource : neige au nord, désert au sud, prairie au centre
+  const ymax = Math.max(...tiles.map(t => Math.abs(t.y))) || 1;
+  for (const t of tiles) {
+    const v = t.y / ymax + (n[t.id] - 0.5) * 0.9;
+    t.biome = v < -0.5 ? 'neige' : v > 0.5 ? 'desert' : 'prairie';
+  }
+  // barrières naturelles : rivières + lacs groupés (la terre reste toujours connexe)
+  const nRivers = radius >= 9 ? 3 : radius >= 7 ? 2 : 1;
+  for (let k = 0; k < nRivers; k++) {
+    const coastLand = land.filter(t => t.type !== 'eau' && t.nb.some(j => tiles[j].type === 'eau') && hexDist(t, O) > radius * 0.5);
+    if (!coastLand.length) break;
+    let cur = coastLand[Math.floor(R() * coastLand.length)];
+    // direction vers l'intérieur
+    let dir = 0, bd = 1e9;
+    for (let d = 0; d < 6; d++) { const j = cur.n6[d]; if (j >= 0) { const dd = hexDist(tiles[j], O); if (dd < bd) { bd = dd; dir = d; } } }
+    const len = Math.round(radius * 0.5 + R() * radius * 0.45);
+    for (let s = 0; s < len; s++) {
+      tryWater(tiles, cur);
+      const turn = R() < 0.35 ? (R() < 0.5 ? 1 : 5) : 0;
+      dir = (dir + turn) % 6;
+      const j = cur.n6[dir];
+      if (j < 0 || hexDist(tiles[j], O) >= radius - 1) break;
+      cur = tiles[j];
+    }
+  }
+  const nLakes = Math.max(2, Math.round(radius * 0.6));
+  for (let k = 0; k < nLakes; k++) {
+    const cand = tiles.filter(t => t.type !== 'eau' && hexDist(t, O) < radius * 0.7 && t.nb.every(j => tiles[j].type !== 'eau'));
+    if (!cand.length) break;
+    let c = cand[Math.floor(R() * cand.length)];
+    const size = 2 + Math.floor(R() * 4);
+    const cluster = [c];
+    tryWater(tiles, c);
+    for (let s = 1; s < size; s++) {
+      const base = cluster[Math.floor(R() * cluster.length)];
+      const opts = base.nb.map(j => tiles[j]).filter(u => u.type !== 'eau');
+      if (!opts.length) continue;
+      const u = opts[Math.floor(R() * opts.length)];
+      if (tryWater(tiles, u)) cluster.push(u);
+    }
+  }
+  // océan vs lac
+  const ocean = new Uint8Array(tiles.length), st = [];
+  for (const t of tiles) if (t.type === 'eau' && t.nb.length < 6) { ocean[t.id] = 1; st.push(t.id); }
+  while (st.length) { const id = st.pop(); for (const j of tiles[id].nb) if (!ocean[j] && tiles[j].type === 'eau') { ocean[j] = 1; st.push(j); } }
+  // taille des lacs : un lac de 3 cases ou plus accueille des ports
+  const lake = new Int32Array(tiles.length);
+  for (const t of tiles) if (t.type === 'eau' && !ocean[t.id] && !lake[t.id]) {
+    const comp = [t.id]; lake[t.id] = -1;
+    for (let i = 0; i < comp.length; i++) for (const j of tiles[comp[i]].nb) if (tiles[j].type === 'eau' && !ocean[j] && !lake[j]) { lake[j] = -1; comp.push(j); }
+    for (const id of comp) lake[id] = comp.length;
+  }
+  // composantes d'eau : deux ports ne commercent que si une étendue d'eau les relie
+  let wc = 0;
+  for (const t of tiles) if (t.type === 'eau' && t.wc == null) {
+    const st = [t.id]; t.wc = wc;
+    while (st.length) for (const j of tiles[st.pop()].nb) if (tiles[j].type === 'eau' && tiles[j].wc == null) { tiles[j].wc = wc; st.push(j); }
+    wc++;
+  }
+  for (const t of tiles) {
+    t.lakeSize = lake[t.id];
+    t.ocean = !!ocean[t.id];
+    t.coast = t.type === 'eau' && t.nb.some(j => tiles[j].type !== 'eau');
+  }
+  return tiles;
+}
+
+/* ---------- Partie ---------- */
+function mkPlayer(id, name, color, bot) {
+  return { id, name, color, bot, alive: true, spawn: -1, hq: -1, w: CFG.START_W, s: CFG.START_S, gold: 0, cd: {}, potions: { burn: 0, bolt: 0, plasma: 0, atomic: 0 }, spawnAt: 0, tiles: 0,
+    ai: { next: 0.4 + id * 0.23, ally: 20 + id * 7 }, elimBy: -1, st: { tilesMax: 0, troopsMade: 0, won: 0, lost: 0, kills: 0, built: 0, ups: 0 } };
+}
+function shuffle(a, R) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(R() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+function createGame(o) {
+  const seed = o.seed != null ? o.seed : Math.floor(Math.random() * 1e9);
+  const tiles = genMap(o.radius, seed);
+  const R = rng(seed ^ 0x9e3779b9);
+  const G = { t: 0, phase: 'spawn', spawnLeft: CFG.SPAWN_TIME, playT: 0, cycleT: 0, cycles: 0, tiles, players: [], regs: [], burns: [], rid: 1, oid: 1,
+    events: [], R, o, seed, land: tiles.filter(t => t.type !== 'eau').length, over: false, result: null, winner: -1, winCheck: 0,
+    diff: DIFF[o.diff] || DIFF.normal, ally: new Set(), traitor: {}, props: [], ships: [] };
+  const cols = shuffle(COLORS.slice(), R);
+  // multijoueur : o.humans = noms des joueurs humains (ids 0..n-1), les bots viennent ensuite
+  const hn = o.humans && o.humans.length ? o.humans : [o.name || 'Vous'];
+  hn.forEach((nm, i) => G.players.push(mkPlayer(i, nm, i === 0 && o.color ? o.color : cols[i], !!o.allBots)));
+  const palette = cols.slice(hn.length);
+  const names = shuffle(BOT_NAMES.slice(), R);
+  for (let i = 0; i < o.bots; i++) {
+    const p = mkPlayer(hn.length + i, names[i], palette[i % palette.length], true);
+    p.spawnAt = 1 + R() * 11;
+    G.players.push(p);
+  }
+  if (o.allBots) G.players[0].name = names[o.bots] || 'Aurelia';
+  return G;
+}
+function emit(G, ev) { if (G.events.length < 300) G.events.push(ev); }
+// joueurs humains (plusieurs en multijoueur) ; chaque message peut viser un seul joueur (to)
+const isHuman = (G, id) => id >= 0 && !!G.players[id] && !G.players[id].bot;
+const human = (G, ...ids) => ids.some(id => isHuman(G, id));
+const note = (G, msg, kind, tile, extra) => emit(G, Object.assign({ type: 'toast', msg, kind: kind || 'info', tile }, extra || {}));
+const noteTo = (G, to, msg, kind, tile) => { if (isHuman(G, to)) note(G, msg, kind, tile, { to }); };
+
+function spawnDist() { return CFG.SPAWN_DIST; }
+function validSpawn(G, t, pid, dist) {
+  if (!t || t.type === 'eau') return false;
+  const md = dist || spawnDist(G);
+  for (const p of G.players) {
+    if (p.id === pid || p.spawn < 0) continue;
+    if (hexDist(t, G.tiles[p.spawn]) < md) return false;
+  }
+  return true;
+}
+function chooseSpawn(G, tid, pid) {
+  pid = pid || 0;
+  if (G.phase !== 'spawn') return false;
+  const t = G.tiles[tid];
+  if (!validSpawn(G, t, pid)) return false;
+  G.players[pid].spawn = tid; return true;
+}
+function botSpawn(G, p) {
+  const land = G.tiles.filter(t => t.type !== 'eau');
+  for (const dist of [5, 4, 3, 2]) {
+    let best = null, bs = -1;
+    for (let i = 0; i < 60; i++) {
+      const t = land[Math.floor(G.R() * land.length)];
+      if (!validSpawn(G, t, p.id, dist)) continue;
+      let md = 99;
+      for (const o of G.players) if (o.id !== p.id && o.spawn >= 0) md = Math.min(md, hexDist(t, G.tiles[o.spawn]));
+      const landN = t.nb.filter(j => G.tiles[j].type !== 'eau').length;
+      const sc = Math.min(md, 7) + landN * 0.5 + G.R() * 1.5;
+      if (sc > bs) { bs = sc; best = t; }
+    }
+    if (!best) best = land.find(t => validSpawn(G, t, p.id, dist));
+    if (best) { p.spawn = best.id; return; }
+  }
+  p.alive = false;
+}
+function startPlay(G) {
+  for (const p of G.players) if (p.spawn < 0) botSpawn(G, p);
+  for (const p of G.players) {
+    if (p.spawn < 0) { p.alive = false; continue; }
+    const t = G.tiles[p.spawn];
+    t.owner = p.id; t.troops = CFG.START_TROOPS; t.b = { t: 'hq', lvl: 1 }; p.hq = t.id; p.st.tilesMax = 1; p.tiles = 1;
+  }
+  G.phase = 'play'; G.cycleT = 0;
+  emit(G, { type: 'start' });
+}
+
+/* ---------- Alliances ---------- */
+const akey = (a, b) => a < b ? a + '-' + b : b + '-' + a;
+const allied = (G, a, b) => a !== b && a >= 0 && b >= 0 && G.ally.has(akey(a, b));
+const isTraitor = (G, id) => (G.traitor[id] || 0) > G.t;
+const allyCount = (G, id) => G.players.filter(p => p.alive && allied(G, id, p.id)).length;
+function makeAlly(G, a, b) {
+  G.ally.add(akey(a, b));
+  // les assauts en cours entre alliés s'arrêtent, les troupes rentrent
+  for (const t of G.tiles) if (t.siege && ((t.owner === a && t.siege.by === b) || (t.owner === b && t.siege.by === a))) t.siege = null;
+  G.props = G.props.filter(p => !((p.from === a && p.to === b) || (p.from === b && p.to === a)));
+  const A = G.players[a], B = G.players[b];
+  noteTo(G, a, `Alliance conclue avec ${B.name}`, 'good'); noteTo(G, b, `Alliance conclue avec ${A.name}`, 'good');
+  emit(G, { type: 'ally' });
+}
+function botAccepts(G, bot, from) {
+  if (isTraitor(G, from) || (bot.ai.wronged && bot.ai.wronged[from])) return false;
+  if (allyCount(G, bot.id) >= 2 || allyCount(G, from) >= 3) return false;
+  const adj = G.tiles.some(t => t.owner === bot.id && t.nb.some(j => G.tiles[j].owner === from));
+  const me = G.players[bot.id].tiles || 1, them = G.players[from].tiles || 1;
+  let p = adj ? 0.35 : 0.65;
+  if (them > me * 1.4) p += 0.25;
+  if (bot.ai.focus != null && G.tiles[bot.ai.focus] && G.tiles[bot.ai.focus].owner === from) p -= 0.4;
+  return G.R() < p;
+}
+function proposeAlly(G, from, to) {
+  const A = G.players[from], B = G.players[to];
+  if (!A || !B || !A.alive || !B.alive || from === to || allied(G, from, to)) return false;
+  if (G.props.some(p => p.from === from && p.to === to)) return false;
+  if (B.bot) {
+    if (botAccepts(G, B, from)) makeAlly(G, from, to);
+    else noteTo(G, from, `${B.name} refuse votre alliance`, 'warn');
+    return true;
+  }
+  G.props.push({ from, to, t: G.t });
+  emit(G, { type: 'proposal', from, to });
+  return true;
+}
+function answerAlly(G, from, to, yes) {
+  const i = G.props.findIndex(p => p.from === from && p.to === to);
+  if (i < 0) return false;
+  G.props.splice(i, 1);
+  if (yes && G.players[from].alive) makeAlly(G, from, to);
+  return true;
+}
+function breakAlly(G, a, b) {
+  if (!allied(G, a, b)) return false;
+  G.ally.delete(akey(a, b));
+  G.traitor[a] = G.t + CFG.TRAITOR_TIME;
+  const B = G.players[b];
+  B.ai.wronged = B.ai.wronged || {}; B.ai.wronged[a] = true;
+  noteTo(G, a, `Vous rompez l'alliance avec ${B.name} : défense réduite pendant ${CFG.TRAITOR_TIME} s`, 'warn');
+  noteTo(G, b, `${G.players[a].name} a rompu votre alliance ! Sa défense est affaiblie un moment`, 'bad');
+  for (const p of G.players) if (p.id !== a && p.id !== b) noteTo(G, p.id, `${G.players[a].name} trahit ${B.name}`, 'info');
+  emit(G, { type: 'ally' });
+  return true;
+}
+
+/* ---------- Or et sorts ---------- */
+function earn(G, pid, killed) { if (pid >= 0 && killed > 0) G.players[pid].gold += killed * CFG.GOLD_KILL; }
+function spellLevel(G, pid) { let L = 0; for (const t of G.tiles) if (t.owner === pid && t.b && t.b.t === 'arcane' && !t.b.con) L = Math.max(L, t.b.lvl); return L; }
+function nearOwn(G, pid, t, R) { for (const u of G.tiles) if (u.owner === pid && hexDist(u, t) <= R) return true; return false; }
+function spellReady(G, p, sp) { return Math.max(0, (p.cd[sp] || 0) - G.t); }
+// potions : achetées une à une à l'usine à sorts (en pièces d'or), puis utilisées sur une tuile
+function canBuyPotion(G, pid, sp) { const p = G.players[pid], S = SPELL[sp]; return !!(p && p.alive && S && G.phase === 'play' && spellLevel(G, pid) >= S.lvl && p.gold >= S.cost && p.w >= (S.wheat || 0)); }
+function buyPotion(G, pid, sp) { if (!canBuyPotion(G, pid, sp)) return false; const p = G.players[pid]; p.gold -= SPELL[sp].cost; p.w -= SPELL[sp].wheat || 0; p.potions[sp]++; return true; }
+// magicien : acheté un à un à une usine à sorts de niveau 8+, il apparaît sur l'usine
+function canBuyMage(G, pid, tid) {
+  const p = G.players[pid], t = G.tiles[tid];
+  if (!p || !p.alive || G.phase !== 'play' || !t || t.owner !== pid || !t.b || t.b.t !== 'arcane' || t.b.con || t.b.lvl < CFG.MAGE_LVL) return false;
+  const e = econ(G, p);
+  return p.gold >= CFG.MAGE_GOLD && p.w >= CFG.MAGE_WHEAT && e.pop + CFG.GOLEM_POP <= e.cap;
+}
+function buyMage(G, pid, tid) {
+  if (!canBuyMage(G, pid, tid)) return false;
+  const p = G.players[pid], t = G.tiles[tid];
+  p.gold -= CFG.MAGE_GOLD; p.w -= CFG.MAGE_WHEAT; t.golems++; t.mages++;
+  emit(G, { type: 'mage', tile: tid, by: pid });
+  return true;
+}
+function canCast(G, pid, sp, tid) {
+  const p = G.players[pid], S = SPELL[sp], t = G.tiles[tid];
+  if (!p || !p.alive || G.phase !== 'play' || !S || !t || t.type === 'eau') return false;
+  if (!(p.potions[sp] > 0) || t.owner === pid) return false; // jamais sur ses propres tuiles
+  const foe = t.owner >= 0 && t.owner !== pid && !allied(G, pid, t.owner);
+  if (sp === 'bolt' && (!foe || power(t) <= 0)) return false;
+  if (sp === 'plasma' && (!foe || !t.b || t.b.t === 'hq')) return false;
+  return true; // pas de distance maximale
+}
+function cast(G, pid, sp, tid) {
+  if (!canCast(G, pid, sp, tid)) return false;
+  const p = G.players[pid], S = SPELL[sp], t = G.tiles[tid];
+  p.potions[sp]--;
+  const victim = t.owner;
+  if (sp === 'burn') G.burns.push({ c: tid, r: S.r, by: pid, until: G.t + S.dur, dur: S.dur });
+  else if (sp === 'bolt') {
+    const plain = t.troops - t.lancers, kp = Math.ceil(plain / 2), kl = Math.ceil(t.lancers / 2), kg = Math.floor(t.golems / 2);
+    t.troops -= kp + kl; t.lancers -= kl; t.golems -= kg; t.mages = Math.min(t.golems, t.mages - Math.floor(t.mages / 2)); t.hurt = 0;
+    emit(G, { type: 'spell', sp, tile: tid, by: pid, k: kp + kl + kg * GP });
+  } else if (sp === 'plasma') {
+    // le rayon touche le sol après la descente de l'orbe : c'est là que tout disparaît
+    (G.strikes || (G.strikes = [])).push({ at: G.t + SPELL.plasma.delay, tile: tid, by: pid });
+  } else if (sp === 'atomic') {
+    (G.strikes || (G.strikes = [])).push({ at: G.t + SPELL.atomic.delay, tile: tid, by: pid, atomic: true });
+    const warned = new Set(); for (const u of G.tiles) if (u.owner >= 0 && u.owner !== pid && hexDist(u, t) <= 1 && !warned.has(u.owner)) { warned.add(u.owner); noteTo(G, u.owner, `${p.name} lance une frappe atomique sur vos terres !`, 'bad', tid); }
+  }
+  if (sp !== 'bolt') emit(G, { type: 'spell', sp, tile: tid, by: pid });
+  if (sp === 'bolt') noteTo(G, victim, `La foudre de ${p.name} frappe vos troupes !`, 'bad', tid);
+  return true;
+}
+// terre brûlée : les ennemis qui la traversent ou s'y battent perdent des soldats
+function burnTick(G, dt) {
+  let dead = false;
+  for (const b of G.burns) {
+    const c = G.tiles[b.c], foe = id => id >= 0 && id !== b.by && !allied(G, b.by, id), dmg = SPELL.burn.dps * dt;
+    for (const r of G.regs) if (!r.done && foe(r.owner) && hexDist(regTile(G, r), c) <= b.r) { earn(G, b.by, hurtReg(r, dmg)); if (r.done) dead = true; }
+    for (const t of G.tiles) {
+      if (hexDist(t, c) > b.r) continue;
+      if (t.siege && foe(t.siege.by)) { earn(G, b.by, harmR(t.siege, dmg)); t.siege.ap = regPow(t.siege); }
+      if (t.siege && foe(t.owner) && t.troops + t.golems > 0) earn(G, b.by, harmT(t, dmg));
+    }
+  }
+  return dead;
+}
+// ralentissement : un régiment ennemi sur une terre brûlée avance moins vite
+function slowAt(G, r) {
+  if (!G.burns.length) return 1;
+  const u = G.tiles[r.path[Math.min(r.path.length - 1, r.seg + (r.t > CFG.HEX_TIME / 2 ? 1 : 0))]];
+  for (const b of G.burns) if (b.by !== r.owner && !allied(G, b.by, r.owner) && hexDist(u, G.tiles[b.c]) <= b.r) return SPELL.burn.slow;
+  return 1;
+}
+
+/* ---------- Puissance (soldats + golems) ---------- */
+const GP = CFG.GOLEM_POW;
+const LP = CFG.LANCER_POW;
+// t.troops compte toute l'infanterie ; t.lancers (inclus dedans) sont les lanciers
+const MP = CFG.MAGE_POW;
+// points de vie et force de frappe d'un groupe (t.golems inclut les magiciens, t.troops inclut les lanciers)
+const hpOf = (n, l, g, m) => (n - l) + LP * l + GP * (g - m) + MP * m;
+const atkOf = (n, l, g, m) => (n - l) + LP * l + CFG.GOLEM_ATK * (g - m) + CFG.MAGE_ATK * m;
+const power = t => hpOf(t.troops, t.lancers || 0, t.golems, t.mages || 0) - (t.hurt || 0);
+const regPow = r => hpOf(r.n, r.l || 0, r.g, r.m || 0) - (r.hurt || 0);
+const TK = { n: 'troops', l: 'lancers', g: 'golems', m: 'mages' }, RK = { n: 'n', l: 'l', g: 'g', m: 'm' };
+// dégâts : soldats d'abord, puis lanciers, golems, magiciens ; une unité blessée garde toutes ses capacités jusqu'à sa mort
+function harm(o, dmg, K) {
+  const hp = () => hpOf(o[K.n], o[K.l] || 0, o[K.g], o[K.m] || 0) - (o.hurt || 0), before = hp();
+  o.hurt = (o.hurt || 0) + Math.max(0, dmg);
+  for (;;) {
+    const plain = o[K.n] - (o[K.l] || 0), gp = o[K.g] - (o[K.m] || 0);
+    if (plain > 0) { if (o.hurt >= 1 - 1e-9) { o[K.n]--; o.hurt -= 1; continue; } break; }
+    if ((o[K.l] || 0) > 0) { if (o.hurt >= LP - 1e-9) { o[K.l]--; o[K.n]--; o.hurt -= LP; continue; } break; }
+    if (gp > 0) { if (o.hurt >= GP - 1e-9) { o[K.g]--; o.hurt -= GP; continue; } break; }
+    if ((o[K.m] || 0) > 0) { if (o.hurt >= MP - 1e-9) { o[K.m]--; o[K.g]--; o.hurt -= MP; continue; } break; }
+    o.hurt = 0; break;
+  }
+  if (o.hurt < 0) o.hurt = 0;
+  return Math.max(0, before - hp());
+}
+const harmR = (r, d) => harm(r, d, RK), harmT = (t, d) => harm(t, d, TK);
+const rho = (n, l, g, m, extra) => { const h = hpOf(n, l || 0, g, m || 0) + (extra || 0); return h > 0 ? (atkOf(n, l || 0, g, m || 0) + (extra || 0)) / h : 1; };
+
+/* ---------- Déplacements ---------- */
+// chemin à travers son territoire ; cibles = ses tuiles et tuiles voisines non alliées
+function reach(G, src, gift) {
+  const pid = src.owner, prev = new Map([[src.id, -1]]), dist = new Map([[src.id, 0]]), q = [src.id], targets = [];
+  for (let h = 0; h < q.length; h++) {
+    const t = G.tiles[q[h]], d = dist.get(t.id);
+    for (const j of t.nb) {
+      if (prev.has(j)) continue;
+      const u = G.tiles[j];
+      if (u.type === 'eau') continue;
+      if (G.encl && !wallPass(G, pid, t, u)) continue; // on n'entre et ne sort d'une enceinte que par sa porte
+      if (allied(G, pid, u.owner)) { if (gift) { prev.set(j, t.id); dist.set(j, d + 1); targets.push(j); } continue; } // on ne traverse jamais un allié
+      prev.set(j, t.id); dist.set(j, d + 1); targets.push(j);
+      if (u.owner === pid) q.push(j);
+    }
+  }
+  return { prev, dist, targets };
+}
+// enceintes (bastion seul ou forteresse) : une seule porte, tournée vers le QG
+function wallPass(G, pid, a, b) {
+  const ea = G.encl.get(a.id), eb = G.encl.get(b.id);
+  const ka = ea && ea.o === pid ? ea.k : -1, kb = eb && eb.o === pid ? eb.k : -1;
+  if (ka === kb) return true;
+  const has = (k, i, o) => { const L = G.gates.get(k); return !!L && L.some(g => g.in === i && g.out === o); };
+  if (ka >= 0 && !has(ka, a.id, b.id)) return false;
+  if (kb >= 0 && !has(kb, b.id, a.id)) return false;
+  return true;
+}
+function computeEnclosures(G) {
+  G.encl = new Map(); G.gates = new Map();
+  const inF = id => { const w = G.walls.get(id); return w ? w.o : (G.fortBas.has(id) ? G.tiles[id].owner : -1); };
+  let k = 0;
+  const groups = [];
+  const seen = new Set();
+  for (const t of G.tiles) {
+    const o = inF(t.id); if (o < 0 || seen.has(t.id) || t.owner !== o) continue;
+    const comp = [], st = [t.id]; seen.add(t.id);
+    while (st.length) { const id = st.pop(); comp.push(id); for (const j of G.tiles[id].nb) if (!seen.has(j) && inF(j) === o && G.tiles[j].owner === o) { seen.add(j); st.push(j); } }
+    groups.push({ o, comp });
+  }
+  for (const t of G.tiles) if (t.owner >= 0 && t.b && t.b.t === 'bastion' && !t.b.con && !seen.has(t.id)) groups.push({ o: t.owner, comp: [t.id] }); // une tour seule n'a pas d'enceinte
+  for (const gr of groups) {
+    const key = k++, set = new Set(gr.comp), P = G.players[gr.o], hq = P && P.hq >= 0 ? G.tiles[P.hq] : null;
+    for (const id of gr.comp) G.encl.set(id, { k: key, o: gr.o });
+    let best = null, bs = 1e9;
+    for (const id of gr.comp) {
+      const t = G.tiles[id];
+      for (const j of t.nb) {
+        if (set.has(j)) continue;
+        const u = G.tiles[j];
+        const d = t.n6.indexOf(j);
+        let sc = (u.type === 'eau' ? 1000 : 0) + (u.owner === gr.o ? 0 : 50) + (d === 0 || d === 3 ? 6 : 0); // portes de préférence sur un bord oblique
+        if (hq) sc += hexDist(u, hq) * 10 + Math.hypot((t.x + u.x) / 2 - hq.x, (t.y + u.y) / 2 - hq.y) * 0.01;
+        if (sc < bs) { bs = sc; best = { in: id, out: j, d: t.n6.indexOf(j) }; }
+      }
+    }
+    G.gates.set(key, best ? [best] : []);
+  }
+  // portes supplémentaires, en nombre minimal, pour que toutes les tuiles restent accessibles depuis le QG
+  for (const P of G.players) {
+    if (!P.alive || P.hq < 0) continue;
+    for (let guard = 0; guard < 30; guard++) {
+      const seen = new Set([P.hq]), st = [P.hq];
+      while (st.length) { const t = G.tiles[st.pop()]; for (const j of t.nb) { const u = G.tiles[j]; if (!seen.has(j) && u.owner === P.id && wallPass(G, P.id, t, u)) { seen.add(j); st.push(j); } } }
+      let best = null, bs = 1e9; const hq = G.tiles[P.hq];
+      for (const id of seen) { const t = G.tiles[id]; for (const j of t.nb) { const u = G.tiles[j]; if (u.owner !== P.id || seen.has(j)) continue; const sc = hexDist(t, hq); if (sc < bs) { bs = sc; best = [t, u]; } } }
+      if (!best) break;
+      const [a, b] = best, ea = G.encl.get(a.id), eb = G.encl.get(b.id);
+      if (ea && ea.o === P.id && (!eb || eb.k !== ea.k)) G.gates.get(ea.k).push({ in: a.id, out: b.id, d: a.n6.indexOf(b.id) });
+      if (eb && eb.o === P.id && (!ea || ea.k !== eb.k)) G.gates.get(eb.k).push({ in: b.id, out: a.id, d: b.n6.indexOf(a.id) });
+    }
+    // chaque zone extérieure voisine (terres libres ou ennemies proches, séparées par l'eau ou le territoire) doit avoir un accès
+    for (let guard = 0; guard < 12; guard++) {
+      const R = new Set([P.hq]), st = [P.hq];
+      while (st.length) { const t = G.tiles[st.pop()]; for (const j of t.nb) { const u = G.tiles[j]; if (!R.has(j) && u.owner === P.id && wallPass(G, P.id, t, u)) { R.add(j); st.push(j); } } }
+      const near2 = new Set(); for (const id of R) for (const j of G.tiles[id].nb) { const u = G.tiles[j]; if (u.owner !== P.id && u.type !== 'eau') { near2.add(j); for (const k of u.nb) { const w = G.tiles[k]; if (w.owner !== P.id && w.type !== 'eau') near2.add(k); } } }
+      // composantes des terres extérieures proches
+      const lab = new Map(); let nl = 0;
+      for (const id of near2) { if (lab.has(id)) continue; const q = [id]; lab.set(id, nl); while (q.length) { const c = G.tiles[q.pop()]; for (const j of c.nb) if (near2.has(j) && !lab.has(j)) { lab.set(j, nl); q.push(j); } } nl++; }
+      const ok = new Set(), cand = new Map();
+      for (const id of R) { const t = G.tiles[id]; for (const j of t.nb) { if (!lab.has(j)) continue; const L = lab.get(j); if (wallPass(G, P.id, t, G.tiles[j])) ok.add(L); else { const sc = hexDist(t, G.tiles[P.hq]); const c = cand.get(L); if (!c || sc < c.sc) cand.set(L, { sc, a: t, b: G.tiles[j] }); } } }
+      let added = 0;
+      for (const [L, c] of cand) { if (ok.has(L)) continue; const ea = G.encl.get(c.a.id); if (ea && ea.o === P.id) { G.gates.get(ea.k).push({ in: c.a.id, out: c.b.id, d: c.a.n6.indexOf(c.b.id) }); added++; } }
+      if (!added) break;
+    }
+    // portes en plus pour qu'aucun passage à travers une muraille n'impose un détour de plus de 4 cases
+    const hq = G.tiles[P.hq], edges = [];
+    for (const [id, e] of G.encl) {
+      if (e.o !== P.id) continue;
+      const a = G.tiles[id];
+      for (const j of a.nb) { const b = G.tiles[j]; if (b.type === 'eau') continue; const eb = G.encl.get(j); if (eb && eb.k === e.k) continue; if (b.owner !== P.id && G.encl.get(j)) continue; edges.push([a, b, hexDist(a, hq)]); }
+    }
+    edges.sort((x, y) => x[2] - y[2]);
+    for (const [a, b] of edges) {
+      if (wallPass(G, P.id, a, b)) continue;
+      const dist = new Map([[a.id, 0]]), q = [a.id];
+      // on compte le trajet en passant aussi par les terres extérieures (celles qu'on peut conquérir en chemin)
+      for (let h = 0; h < q.length; h++) { const t = G.tiles[q[h]], d = dist.get(t.id); if (d >= 5) continue; for (const j of t.nb) { const u = G.tiles[j]; if (dist.has(j) || u.type === 'eau' || !wallPass(G, P.id, t, u)) continue; if (u.owner !== P.id && t.owner !== P.id && G.encl.get(j)) continue; dist.set(j, d + 1); q.push(j); } }
+      const best = dist.has(b.id) ? dist.get(b.id) : 99;
+      if (best <= 5) continue;
+      const ea = G.encl.get(a.id), eb = G.encl.get(b.id);
+      G.gates.get(ea.k).push({ in: a.id, out: b.id, d: a.n6.indexOf(b.id) });
+      if (eb && eb.o === P.id && eb.k !== ea.k) G.gates.get(eb.k).push({ in: b.id, out: a.id, d: b.n6.indexOf(a.id) });
+    }
+  }
+}
+function pathTo(prev, dst) { const p = []; let c = dst; while (c !== -1 && c !== undefined) { p.push(c); c = prev.get(c); } return p.reverse(); }
+function activeOrders(G, pid) { const s = new Set(); for (const r of G.regs) if (r.owner === pid && !r.done && !r.rally) s.add(r.order); return s; }
+function activeAttacks(G, pid) { const s = new Set(); for (const r of G.regs) if (r.owner === pid && !r.done && !r.rally && r.atk) s.add(r.order); return s; }
+const newOrder = G => G.oid++;
+// au plus 5 mouvements d'armée, dont 2 attaques, en même temps
+function canOrder(G, pid, order, atk) {
+  const s = activeOrders(G, pid);
+  if (order != null && s.has(order)) return true;
+  if (s.size >= CFG.MAX_ORDERS) return false;
+  return !atk || activeAttacks(G, pid).size < CFG.MAX_ATTACKS;
+}
+function launch(G, pid, s, dstId, n, rc, rally, g, order, l) {
+  g = g || 0;
+  if (!rc.prev.has(dstId) || dstId === s.id || n + g <= 0) return false;
+  // lanciers emmenés au prorata, sauf demande précise
+  if (l == null) l = s.troops > 0 ? Math.round(n * s.lancers / s.troops) : 0;
+  l = Math.max(Math.max(0, n - (s.troops - s.lancers)), Math.min(l, s.lancers, n));
+  // magiciens : ils partent en premier parmi les golems envoyés
+  const m = Math.min(s.mages, g);
+  s.troops -= n; s.lancers -= l; s.golems -= g; s.mages -= m;
+  const d = G.tiles[dstId];
+  G.regs.push({ id: G.rid++, owner: pid, n, g, l, m, path: pathTo(rc.prev, dstId), seg: 0, t: 0, rally: !!rally, order: order == null ? newOrder(G) : order,
+    atk: d.owner !== pid && !allied(G, pid, d.owner), gift: allied(G, pid, d.owner) });
+  return true;
+}
+function ratioAmount(t, ratio) {
+  const avail = Math.max(0, t.troops - CFG.MIN_GARRISON);
+  return { n: avail ? Math.max(1, Math.min(avail, Math.round(avail * ratio))) : 0, g: Math.round(t.golems * ratio) };
+}
+// un ordre = un mouvement d'armée ; au plus 5 en même temps (les fanions ne comptent pas)
+function send(G, pid, srcId, dstId, n, rc, g, order, gift) {
+  g = g || 0;
+  const s = G.tiles[srcId];
+  if (G.phase !== 'play' || !s || s.owner !== pid || n < 0 || g < 0 || g > s.golems || n > s.troops) return false;
+  if (n < 1 && g === 0) return false;
+  const d = G.tiles[dstId];
+  if (!d || (allied(G, pid, d.owner) && !gift)) return false;
+  if (d.owner < 0 && n < CFG.CAPTURE_COST && g === 0 && order == null) return false; // une attaque groupée peut cumuler
+  if (!canOrder(G, pid, order, d.owner !== pid && !allied(G, pid, d.owner))) return false;
+  return launch(G, pid, s, dstId, n, rc || reach(G, s, gift), false, g, order == null ? newOrder(G) : order);
+}
+
+/* ---------- Fanions de rassemblement ---------- */
+function setRally(G, pid, bId, dstId) {
+  const b = G.tiles[bId];
+  if (!b || b.owner !== pid || !b.b || (b.b.t !== 'hq' && b.b.t !== 'barracks')) return false;
+  if (dstId < 0 || dstId === bId) { delete b.b.rally; return true; }
+  const d = G.tiles[dstId];
+  if (!d || d.owner !== pid) return false;
+  b.b.rally = dstId; return true;
+}
+function rallyFrom(G, p, t, n, g, l) {
+  if (!t.b || t.b.rally == null) return;
+  const d = G.tiles[t.b.rally];
+  if (!d || d.owner !== p.id) { delete t.b.rally; return; }
+  const rc = reach(G, t);
+  if (rc.prev.has(d.id)) launch(G, p.id, t, d.id, Math.min(n, t.troops), rc, true, Math.min(g, t.golems), undefined, l);
+}
+function dropRalliesTo(G, t, oldOwner) {
+  if (oldOwner < 0) return;
+  for (const u of G.tiles) if (u.owner === oldOwner && u.b && u.b.rally === t.id) {
+    delete u.b.rally;
+    noteTo(G, oldOwner, 'Votre fanion a été détruit : sa tuile est tombée', 'warn', u.id);
+  }
+}
+
+/* ---------- Combat ---------- */
+// bastion qui couvre la tuile t (sa tuile + voisines, 2 cases dès le niveau 7) — le plus fort l'emporte, pas de cumul
+function zoneBastion(G, t) {
+  if (t.owner < 0) return null;
+  let best = null;
+  const seen = new Set([t.id]), check = u => {
+    if (u.owner === t.owner && u.b && u.b.t === 'bastion' && !u.b.con && hexDist(u, t) <= FX.bastionZone(u.b.lvl) && (!best || u.b.lvl > best.b.lvl)) best = u;
+  };
+  check(t);
+  for (const j of t.nb) {
+    if (!seen.has(j)) { seen.add(j); check(G.tiles[j]); }
+    for (const k of G.tiles[j].nb) if (!seen.has(k)) { seen.add(k); check(G.tiles[k]); }
+  }
+  return best;
+}
+function defense(G, t) {
+  let mult = 1, src = null;
+  if (t.b && t.b.t === 'hq') { mult = FX.hqDef(t.b.lvl); src = 'hq'; }
+  const z = zoneBastion(G, t);
+  if (z && FX.bastionDef(z.b.lvl) > mult) { mult = FX.bastionDef(z.b.lvl); src = 'bastion'; }
+  const wl = G.walls && G.walls.get(t.id);
+  if (wl && t.owner === wl.o && FX.wallDef(wl.l) > mult) { mult = FX.wallDef(wl.l); src = 'muraille'; }
+  if (t.owner >= 0 && isTraitor(G, t.owner)) mult *= CFG.TRAITOR_MALUS;
+  // garnison fixe du bastion : défend même vide, se reconstitue après chaque assaut
+  // une tuile sans défenseur compte toujours 1 soldat fictif (il faut le vaincre)
+  const base = t.owner >= 0 ? (t.b && t.b.t === 'bastion' && !t.b.con ? FX.bastionGuard(t.b.lvl) : power(t) > 0 ? 0 : 1) : 0;
+  const guard = Math.max(0, base - (t.siege ? t.siege.gd || 0 : 0));
+  const g = power(t);
+  return { g, guard, mult, src, zone: z ? z.id : -1, D: (g + guard) * mult, eff: mult };
+}
+function startSiege(G, t, pid, n, g, order, l, m, hurt) {
+  g = g || 0; l = l || 0; m = m || 0;
+  t.siege = { by: pid, n, g, l, m, hurt: hurt || 0, ap: 0, t: 0, dmg: 0, def0: power(t) };
+  t.siege.ap = regPow(t.siege);
+  if (t.owner >= 0 && human(G, t.owner)) noteTo(G, t.owner, `${G.players[pid].name} attaque votre ${t.b ? BLD[t.b.t].name.toLowerCase() : terrainName(t).toLowerCase()} !`, 'bad', t.id);
+}
+function arrive(G, r) {
+  const P = G.players[r.owner];
+  if (!P.alive) return;
+  const t = G.tiles[r.path[r.path.length - 1]];
+  if (t.owner === r.owner) { t.troops += r.n; t.lancers += r.l || 0; t.golems += r.g; t.mages += r.m || 0; return; }
+  if (allied(G, r.owner, t.owner)) { // renfort offert à un allié : les troupes passent sous son commandement
+    if (r.gift) { t.troops += r.n; t.lancers += r.l || 0; t.golems += r.g; t.mages += r.m || 0; noteTo(G, t.owner, `${P.name} vous envoie ${r.n} soldats en renfort`, 'good', t.id); }
+    return;
+  }
+  const s = t.siege, rp = regPow(r);
+  if (!s) { startSiege(G, t, r.owner, r.n, r.g, null, r.l, r.m, r.hurt); return; }
+  if (s.by === r.owner) { s.n += r.n; s.l += r.l || 0; s.g += r.g; s.m = (s.m || 0) + (r.m || 0); s.hurt += r.hurt || 0; s.ap = regPow(s); return; }
+  const O = G.players[s.by];
+  if (rp > s.ap) {
+    harmR(r, s.ap);
+    noteTo(G, r.owner, `Accrochage gagné contre ${O.name}`, 'good', t.id); noteTo(G, s.by, `Accrochage perdu contre ${P.name}`, 'bad', t.id);
+    t.siege = null; if (r.n + r.g > 0) startSiege(G, t, r.owner, r.n, r.g, null, r.l, r.m, r.hurt);
+  } else {
+    harmR(s, rp); s.ap = regPow(s);
+    noteTo(G, s.by, `Accrochage gagné contre ${P.name}`, 'good', t.id); noteTo(G, r.owner, `Accrochage perdu contre ${O.name}`, 'bad', t.id);
+    if (s.n + s.g <= 0) t.siege = null;
+  }
+}
+function capture(G, t, P, n, g, l, m, hurt) {
+  const old = t.owner;
+  t.owner = P.id; t.troops = n; t.lancers = Math.min(n, l || 0); t.golems = g || 0; t.mages = Math.min(t.golems, m || 0); t.hurt = n + g > 0 ? hurt || 0 : 0; t.tf = 0;
+  if (t.b) delete t.b.rally;
+  dropRalliesTo(G, t, old);
+}
+function eliminate(G, E, P) {
+  E.alive = false; E.elimBy = P.id; P.st.kills++;
+  P.w += E.w; P.s += E.s; E.w = 0; E.s = 0;
+  for (const k of [...G.ally]) if (k.split('-').map(Number).includes(E.id)) G.ally.delete(k);
+  for (const u of G.tiles) {
+    if (u.owner === E.id) { u.owner = -1; u.troops = 0; u.lancers = 0; u.golems = 0; u.mages = 0; u.hurt = 0; u.tf = 0; if (u.b) delete u.b.rally; }
+    if (u.siege && u.siege.by === E.id) u.siege = null;
+  }
+  for (const r of G.regs) if (r.owner === E.id) r.done = true;
+  noteTo(G, E.id, `Vous êtes éliminé par ${P.name}`, 'bad'); noteTo(G, P.id, `Vous avez éliminé ${E.name} et pillé ses réserves`, 'good');
+  for (const q of G.players) if (q.id !== E.id && q.id !== P.id) noteTo(G, q.id, `${E.name} est éliminé par ${P.name}`, 'info');
+  emit(G, { type: 'elim', id: E.id, by: P.id });
+}
+// tours de défense : tirs sur les régiments ennemis en marche et les assauts dans leur portée
+function regTile(G, r) { return G.tiles[r.path[Math.min(r.path.length - 1, r.seg + (r.t > CFG.HEX_TIME / 2 ? 1 : 0))]]; }
+function hurtReg(r, dmg) {
+  const k = harmR(r, dmg);
+  if (r.n + r.g <= 0) r.done = true;
+  return k;
+}
+function towerThreat(G, pid, t) {
+  let k = 0;
+  for (const tw of G.tiles) if (tw.b && tw.b.t === 'tower' && !tw.b.con && tw.owner >= 0 && tw.owner !== pid && !allied(G, pid, tw.owner) && hexDist(tw, t) <= FX.towerRange(tw.b.lvl)) k += Math.ceil(FX.towerDmg(tw.b.lvl) * 2);
+  return k;
+}
+function towers(G, dt) {
+  let dead = false;
+  for (const tw of G.tiles) {
+    if (!tw.b || tw.b.t !== 'tower' || tw.owner < 0 || tw.b.con) continue;
+    const o = tw.owner, L = tw.b.lvl;
+    tw.b.cd = (tw.b.cd || 0) - dt;
+    if (tw.b.cd > 0) continue;
+    const R = FX.towerRange(L), foe = id => id !== o && id >= 0 && !allied(G, o, id);
+    const cand = [];
+    for (const t of G.tiles) if (t.siege && foe(t.siege.by) && t.siege.n + t.siege.g > 0 && hexDist(t, tw) <= R) cand.push({ t, pri: (t.owner === o ? 0 : 2) + hexDist(t, tw) * 0.1 });
+    for (const r of G.regs) {
+      if (r.done || !foe(r.owner)) continue;
+      const u = regTile(G, r); if (hexDist(u, tw) > R) continue;
+      const dst = G.tiles[r.path[r.path.length - 1]];
+      cand.push({ r, pri: (dst.owner === o ? 1 : 3) + hexDist(u, tw) * 0.1 });
+    }
+    if (!cand.length) { tw.b.cd = 0; continue; }
+    cand.sort((a, b) => a.pri - b.pri);
+    tw.b.cd = FX.towerReload(L);
+    const dmg = FX.towerDmg(L), kind = FX.towerKind(L);
+    for (const c of cand.slice(0, FX.towerTargets(L))) {
+      let k;
+      if (c.r) { k = hurtReg(c.r, dmg); earn(G, o, k); if (c.r.done) dead = true; emit(G, { type: 'shot', from: tw.id, reg: c.r, kind, k }); }
+      else { const s = c.t.siege; k = harmR(s, dmg); s.ap = regPow(s); earn(G, o, k); emit(G, { type: 'shot', from: tw.id, tile: c.t.id, kind, k }); }
+    }
+  }
+  return dead;
+}
+// écrasement : plus une armée domine l'autre, plus le combat est court (même issue, pertes inchangées)
+function crush(a, b) { const r = Math.max(a, b) / Math.max(0.5, Math.min(a, b)); return Math.min(CFG.CRUSH_MAX, Math.max(1, Math.pow(r, 0.6))); }
+// les deux camps fondent en direct jusqu'à ce qu'il n'en reste qu'un
+function battleStep(G, t, dt) {
+  const s = t.siege, P = G.players[s.by];
+  if (!P.alive) { t.siege = null; return; }
+  if (t.owner === s.by) { t.troops += s.n; t.lancers += s.l || 0; t.golems += s.g; t.mages += s.m || 0; t.siege = null; return; }
+  s.t += dt;
+  if (t.owner < 0) {
+    // milice neutre : 5 soldats gris qui se battent ; les deux camps fondent au même rythme
+    const left = () => CFG.CAPTURE_COST - (s.gd || 0);
+    if (s.n + s.g > 0) {
+      const r0 = CFG.CAPTURE_COST / CFG.NEUTRAL_CAPTURE * crush(s.ap, left()) * dt;
+      const toMil = Math.min(r0 * rho(s.n, s.l, s.g, s.m), left()), toA = Math.min(r0, s.ap);
+      s.gd = (s.gd || 0) + toMil; harmR(s, toA); s.ap = regPow(s);
+    }
+    if (left() <= 1e-6) {
+      t.siege = null;
+      capture(G, t, P, s.n, s.g, s.l, s.m, s.hurt);
+      emit(G, { type: 'cap', tile: t.id, by: P.id, cost: CFG.CAPTURE_COST });
+    } else if (s.n + s.g <= 0) {
+      // des renforts du même joueur sont en route : la milice blessée les attend
+      if (G.regs.some(r => !r.done && r.owner === s.by && r.path[r.path.length - 1] === t.id)) { s.ap = 0; return; }
+      t.siege = null;
+      noteTo(G, P.id, `Attaque repoussée par la milice neutre (${Math.ceil(left())} restant${left() > 1 ? 's' : ''})`, 'bad', t.id);
+      emit(G, { type: 'hold', tile: t.id });
+    }
+    return;
+  }
+  if (allied(G, t.owner, s.by)) { t.siege = null; return; }
+  const d = defense(G, t);
+  if (d.g + d.guard > 0 && s.n + s.g > 0) {
+    // chaque camp perd des points de vie selon la force de frappe de l'autre (golems solides, magiciens dévastateurs)
+    const S2 = (CFG.BATTLE_BASE + CFG.BATTLE_K * Math.min(s.ap, d.D)) * crush(s.ap, d.D) * dt;
+    const rA = rho(s.n, s.l, s.g, s.m), rD = rho(t.troops, t.lancers, t.golems, t.mages, d.guard);
+    earn(G, t.owner, harmR(s, Math.min(S2 * rD, s.ap))); s.ap = regPow(s); // le défenseur gagne de l'or sur les assaillants tués
+    let hit = S2 * rA / d.mult;
+    if (d.guard > 0) { const a = Math.min(hit, d.guard); s.gd = (s.gd || 0) + a; hit -= a; }
+    if (hit > 0) earn(G, s.by, harmT(t, hit));
+  }
+  if (t.troops + t.golems <= 0 && defense(G, t).guard <= 0.01 && s.n + s.g > 0 && s.t >= (d.src === 'bastion' || d.src === 'muraille' || (t.b && t.b.t === 'bastion') ? CFG.MIN_BATTLE_PROT : CFG.MIN_BATTLE)) winAttack(G, t);
+  else if (s.n + s.g <= 0) holdDefense(G, t);
+}
+function winAttack(G, t) {
+  const s = t.siege; t.siege = null;
+  const P = G.players[s.by], E = G.players[t.owner];
+
+  const wasHQ = t.b && t.b.t === 'hq';
+  P.st.won++; E.st.lost++;
+  noteTo(G, P.id, t.b ? `Vous avez capturé le ${BLD[t.b.t].name.toLowerCase()} de ${E.name}` : `Tuile prise à ${E.name}`, 'good', t.id);
+  noteTo(G, E.id, `${P.name} a pris votre ${wasHQ ? 'QG' : t.b ? BLD[t.b.t].name.toLowerCase() : terrainName(t).toLowerCase()}`, 'bad', t.id);
+  if (wasHQ) { t.b = null; eliminate(G, E, P); }
+  // butin : prendre un moulin ou une carrière rapporte du blé ou de la pierre
+  if (t.b && (t.b.t === 'mill' || t.b.t === 'quarry')) {
+    const v = 8 * t.b.lvl;
+    if (t.b.t === 'mill') P.w += v; else P.s += v;
+    noteTo(G, P.id, `Butin : +${v} ${t.b.t === 'mill' ? 'blé' : 'pierre'}`, 'good', t.id);
+  }
+  if (t.b) delete t.b.demo;
+  capture(G, t, P, s.n, s.g, s.l, s.m, s.hurt);
+  emit(G, { type: 'cap', tile: t.id, by: P.id, battle: true });
+}
+function holdDefense(G, t) {
+  const s = t.siege; t.siege = null;
+  const P = G.players[s.by], E = G.players[t.owner];
+  P.st.lost++; E.st.won++;
+  noteTo(G, P.id, `Attaque repoussée par ${E.name}`, 'bad', t.id);
+  noteTo(G, E.id, `Vous avez repoussé ${P.name}`, 'good', t.id);
+  emit(G, { type: 'hold', tile: t.id });
+}
+// murailles : entre deux bastions d'un même joueur à 3 cases au plus, de centre de tuile en centre de tuile
+// à travers son territoire, en passant au plus loin de son QG pour englober le plus de terrain
+function computeWalls(G) {
+  G.walls = new Map(); G.wallPaths = [];
+  // bastions et tours servent de points d'appui aux murailles (les tours n'ont pas le bonus de défense du bastion)
+  const bas = G.tiles.filter(t => t.owner >= 0 && t.b && (t.b.t === 'bastion' || t.b.t === 'tower') && !t.b.con);
+  for (let i = 0; i < bas.length; i++) for (let j = i + 1; j < bas.length; j++) {
+    const a = bas[i], b = bas[j], o = a.owner;
+    if (b.owner !== o || hexDist(a, b) > 3) continue;
+    if (a.b.t === 'tower' && b.b.t === 'tower') continue; // une tour n'est murée que reliée à un bastion
+    const dist = new Map([[b.id, 0]]), q = [b.id];
+    for (let h = 0; h < q.length; h++) for (const k of G.tiles[q[h]].nb) if (!dist.has(k) && G.tiles[k].owner === o && dist.get(q[h]) < 4) { dist.set(k, dist.get(q[h]) + 1); q.push(k); }
+    if (!dist.has(a.id)) continue;
+    const hq = G.tiles[G.players[o].hq], path = [a];
+    let c = a;
+    while (c !== b) {
+      const opts = c.nb.filter(k => dist.get(k) === dist.get(c.id) - 1).map(k => G.tiles[k]);
+      c = opts.reduce((x, y) => (hq ? hexDist(y, hq) - hexDist(x, hq) : 0) > 0 ? y : x);
+      path.push(c);
+    }
+    const L = Math.min(a.b.lvl, b.b.lvl);
+    G.wallPaths.push({ path: path.map(t => t.id), lvl: L, owner: o });
+    for (const t of path) if (t !== a && t !== b) { const w = G.walls.get(t.id); if (!w || w.l < L) G.walls.set(t.id, { l: L, o }); }
+  }
+  // l'enceinte englobe aussi les tuiles presque entourées (au moins 4 voisines fortifiées) : une seule forteresse, sans trous
+  G.fortBas = new Set(); for (const w of G.wallPaths) { G.fortBas.add(w.path[0]); G.fortBas.add(w.path[w.path.length - 1]); }
+  for (let pass = 0; pass < 2; pass++) {
+    const add = [];
+    for (const t of G.tiles) {
+      if (t.owner < 0 || G.walls.has(t.id) || G.fortBas.has(t.id)) continue;
+      let n = 0, L = 0;
+      for (const j of t.nb) { const w = G.walls.get(j); if ((w && w.o === t.owner) || (G.fortBas.has(j) && G.tiles[j].owner === t.owner)) { n++; L = Math.max(L, w ? w.l : G.tiles[j].b.lvl); } }
+      if (n >= 4) add.push([t, L]);
+    }
+    for (const [t, L] of add) G.walls.set(t.id, { l: L, o: t.owner });
+    if (!add.length) break;
+  }
+  computeEnclosures(G);
+}
+// une tuile coupée de son QG redevient libre et perd son bâtiment
+function cutOff(G) {
+  for (const p of G.players) {
+    if (!p.alive || p.hq < 0) continue;
+    const seen = new Uint8Array(G.tiles.length), st = [p.hq]; seen[p.hq] = 1;
+    while (st.length) { const id = st.pop(); for (const j of G.tiles[id].nb) if (!seen[j] && G.tiles[j].owner === p.id) { seen[j] = 1; st.push(j); } }
+    let lost = 0;
+    for (const t of G.tiles) if (t.owner === p.id && !seen[t.id]) {
+      dropRalliesTo(G, t, p.id);
+      t.owner = -1; t.troops = 0; t.lancers = 0; t.golems = 0; t.mages = 0; t.hurt = 0; t.tf = 0; t.b = null; lost++;
+      emit(G, { type: 'lost', tile: t.id });
+    }
+    if (lost) noteTo(G, p.id, `${lost} tuile${lost > 1 ? 's' : ''} coupée${lost > 1 ? 's' : ''} de votre QG : perdue${lost > 1 ? 's' : ''}`, 'bad');
+  }
+}
+
+/* ---------- Économie ---------- */
+const portWaters = (G, t) => new Set(t.nb.map(j => G.tiles[j]).filter(u => u.type === 'eau' && (u.ocean || u.lakeSize >= 3)).map(u => u.wc));
+const seaLinked = (G, a, b) => { const A = portWaters(G, a); for (const w of portWaters(G, b)) if (A.has(w)) return true; return false; };
+const isCoast = (G, t) => t.type !== 'eau' && t.nb.some(j => G.tiles[j].type === 'eau' && (G.tiles[j].ocean || G.tiles[j].lakeSize >= 3));
+function econ(G, p) {
+  const e = { w: 0, s: 0, tr: 0, wUse: 0, sUse: 0, tiles: 0, cap: CFG.CAP_BASE, pop: 0, barracks: [], ports: [], bld: {}, golems: 0, gol: 0, lan: 0 };
+  for (const t of G.tiles) {
+    if (t.owner !== p.id) continue;
+    e.tiles++; e.pop += t.troops + CFG.GOLEM_POP * t.golems; e.golems += t.golems;
+    if (t.type === 'ble') e.w += FX.tile; else if (t.type === 'pierre') e.s += FX.tile;
+    const b = t.b; if (!b) continue;
+    const L = b.lvl;
+    e.bld[b.t] = (e.bld[b.t] || 0) + 1;
+    if (b.con) continue; // chantier : rien ne tourne avant la fin des travaux
+    if (b.t === 'hq') { const v = FX.hqProd(L); e.w += v; e.s += v; e.tr += v; }
+    else if (b.t === 'mill') e.w += FX.mill(L);
+    else if (b.t === 'quarry') e.s += FX.quarry(L);
+    else if (b.t === 'port') e.ports.push(t);
+    else if (b.t === 'barracks') { e.barracks.push(t); const k = FX.barracksKind(L); if (k === 'soldat') e.tr += FX.barracks(L); else if (k === 'lancer') { e.tr += FX.lancers(L); e.lan += FX.lancers(L); } }
+  }
+  e.cap += CFG.CAP_WHEAT * e.w; // le blé nourrit l'armée : il fixe sa taille maximale
+  for (const r of G.regs) if (r.owner === p.id && !r.done) { e.pop += r.n + CFG.GOLEM_POP * r.g; e.golems += r.g; }
+  for (const t of G.tiles) if (t.siege && t.siege.by === p.id) e.pop += t.siege.n + CFG.GOLEM_POP * t.siege.g;
+  for (const b of e.barracks) if (b.b.lvl >= CFG.GOLEM_LVL) { e.gol++; e.sUse += CFG.GOLEM_STONE; }
+  // commerce maritime : chaque port échange avec les ports alliés, plus c'est loin plus ça rapporte
+  e.trade = 0;
+  for (const a of e.ports) for (const o of G.players) {
+    if (!o.alive || !allied(G, p.id, o.id)) continue;
+    for (const b of G.tiles) if (b.owner === o.id && b.b && b.b.t === 'port' && seaLinked(G, a, b)) e.trade += hexDist(a, b) * 0.08 * FX.port(a.b.lvl);
+  }
+  return e;
+}
+function addTroops(G, p, t, amt) {
+  if (amt <= 0) return 0;
+  t.tf += amt;
+  const k = Math.floor(t.tf + 1e-9);
+  t.tf -= k;
+  if (k > 0) {
+    t.troops += k; p.st.troopsMade += k;
+    if (p.id === 0 && !p.bot && !(t.b && t.b.t === 'hq')) emit(G, { type: 'pop', tile: t.id, kind: 't', v: k, d: 0.7 });
+    rallyFrom(G, p, t, k, 0);
+  }
+  return amt;
+}
+function addLancers(G, p, t, amt) {
+  if (amt <= 0) return 0;
+  t.lf = (t.lf || 0) + amt;
+  const k = Math.floor(t.lf + 1e-9); t.lf -= k;
+  if (k > 0) {
+    t.troops += k; t.lancers += k; p.st.troopsMade += k;
+    if (p.id === 0 && !p.bot) emit(G, { type: 'pop', tile: t.id, kind: 'l', v: k, d: 1.1 });
+    rallyFrom(G, p, t, k, 0, k);
+  }
+  return amt;
+}
+function addGolem(G, p, t) {
+  t.golems++; p.st.golems = (p.st.golems || 0) + 1;
+  if (p.id === 0 && !p.bot) emit(G, { type: 'pop', tile: t.id, kind: 'g', v: 1, d: 0.9 });
+  rallyFrom(G, p, t, 0, 1);
+}
+function produce(G) {
+  G.cycles++;
+  for (const p of G.players) {
+    if (!p.alive || p.hq < 0) continue;
+    const e = econ(G, p);
+    p.w += e.w; p.s += e.s;
+    if (human(G, p.id)) for (const t of G.tiles) {
+      if (t.owner !== 0 || !t.b || t.b.con) continue;
+      const L = t.b.lvl;
+      if (t.b.t === 'mill') emit(G, { type: 'pop', tile: t.id, kind: 'w', v: FX.mill(L) + (t.type === 'ble' ? FX.tile : 0) });
+      else if (t.b.t === 'quarry') emit(G, { type: 'pop', tile: t.id, kind: 's', v: FX.quarry(L) + (t.type === 'pierre' ? FX.tile : 0) });
+      else if (t.b.t === 'hq') { emit(G, { type: 'pop', tile: t.id, kind: 'w', v: FX.hqProd(L) }); emit(G, { type: 'pop', tile: t.id, kind: 's', v: FX.hqProd(L), d: 0.35 }); }
+    }
+    if (e.trade > 0) {
+      const tw = e.trade / 2, ts = e.trade / 2;
+      p.w += tw; p.s += ts;
+      if (human(G, p.id)) emit(G, { type: 'trade', w: tw, s: ts });
+      for (const a of e.ports) for (const b of G.tiles) if (b.b && b.b.t === 'port' && b.owner >= 0 && allied(G, p.id, b.owner) && seaLinked(G, a, b)) emit(G, { type: 'ship', from: a.id, to: b.id, owner: p.id });
+    }
+    let room = e.cap - e.pop;
+    const hq = G.tiles[p.hq];
+    room -= addTroops(G, p, hq, Math.max(0, Math.min(FX.hqProd(hq.b.lvl), room)));
+    for (const b of e.barracks) {
+      if (b.b.lvl < CFG.GOLEM_LVL) { delete b.b.gState; continue; }
+      if (room < CFG.GOLEM_POP) { b.b.gState = 'plein'; continue; }
+      if (p.s < CFG.GOLEM_STONE) { b.b.gState = 'pierre'; continue; }
+      b.b.gState = 'ok'; p.s -= CFG.GOLEM_STONE; room -= CFG.GOLEM_POP; addGolem(G, p, b);
+    }
+    // lanciers (casernes niv. 5 à 9) : gratuits, une place comme un soldat
+    for (const b of e.barracks) {
+      const lz = FX.lancers(b.b.lvl);
+      if (!lz || room < 1) continue;
+      room -= addLancers(G, p, b, Math.min(lz, room));
+    }
+    // soldats (casernes niv. 1 à 4) : gratuits, dans la limite de la capacité d'armée
+    for (const b of e.barracks) {
+      if (FX.barracksKind(b.b.lvl) !== 'soldat') continue;
+      if (room < 1) { b.b.state = 'plein'; continue; }
+      b.b.state = 'ok';
+      const want = Math.min(FX.barracks(b.b.lvl), room);
+      if (want > 0) room -= addTroops(G, p, b, want);
+    }
+  }
+}
+const afford = (p, c) => p.w >= c.w && p.s >= c.s;
+function upCost(type, L) { const B = BLD[type], f = Math.pow(B.g, L - 1); return { w: Math.round(B.up.w * f), s: Math.round(B.up.s * f) }; }
+function canPlace(G, t, type) { const B = BLD[type]; return !!B.on && t.type !== 'eau' && B.on.includes(t.type) && (!B.coast || isCoast(G, t)); }
+function canBuild(G, p, t, type) {
+  return canPlace(G, t, type) && t.owner === p.id && !t.b && !t.siege && afford(p, BLD[type].cost);
+}
+function build(G, pid, tid, type) {
+  const p = G.players[pid], t = G.tiles[tid];
+  if (G.phase !== 'play' || !canBuild(G, p, t, type)) return false;
+  const c = BLD[type].cost; p.w -= c.w; p.s -= c.s;
+  t.b = { t: type, lvl: 1, con: BLD[type].time || 0, conT: BLD[type].time || 0 }; p.st.built++;
+  emit(G, { type: 'build', tile: tid });
+  return true;
+}
+// démolir un de ses bâtiments (pas le QG) : prend quelques secondes, impossible pendant une attaque
+function canDemolish(G, pid, t) { return G.phase === 'play' && t.owner === pid && !!t.b && t.b.t !== 'hq' && !t.siege; }
+function demolish(G, pid, tid) {
+  const t = G.tiles[tid];
+  if (!canDemolish(G, pid, t)) return false;
+  if (t.b.demo > 0) { delete t.b.demo; return true; } // second appui : annuler
+  t.b.demo = CFG.DEMOLISH; return true;
+}
+const upgradable = t => !!t.b && t.b.t !== 'hq' && t.b.lvl < CFG.MAX_LVL;
+function canUpgrade(G, p, t) { return t.owner === p.id && upgradable(t) && !t.siege && !t.b.con && afford(p, upCost(t.b.t, t.b.lvl)); }
+function upgrade(G, pid, tid) {
+  const p = G.players[pid], t = G.tiles[tid];
+  if (G.phase !== 'play' || !canUpgrade(G, p, t)) return false;
+  const c = upCost(t.b.t, t.b.lvl); p.w -= c.w; p.s -= c.s; t.b.lvl++; p.st.ups++;
+  emit(G, { type: 'up', tile: tid });
+  return true;
+}
+
+/* ---------- Boucle ---------- */
+function checkEnd(G) {
+  const counts = new Array(G.players.length).fill(0);
+  for (const t of G.tiles) if (t.owner >= 0) counts[t.owner]++;
+  for (const p of G.players) { p.tiles = counts[p.id]; if (p.tiles > p.st.tilesMax) p.st.tilesMax = p.tiles; }
+  const alive = G.players.filter(p => p.alive);
+  if (G.winner < 0) {
+    const lead = alive.find(p => p.tiles >= CFG.WIN_SHARE * G.land);
+    if (alive.length === 1 || lead) {
+      G.winner = (lead || alive[0]).id;
+      emit(G, { type: 'winner', id: G.winner });
+    }
+  }
+  // fin de partie pour chaque humain (en solo : le joueur 0)
+  G.ended = G.ended || {};
+  for (const p of G.players) {
+    if (p.bot || G.ended[p.id]) continue;
+    const res = !p.alive ? 'defeat' : G.winner === p.id ? 'victory' : null;
+    if (!res) continue;
+    G.ended[p.id] = res; emit(G, { type: 'end', result: res, to: p.id });
+    if (p.id === 0) { G.over = true; G.result = res; G.endT = G.playT; }
+  }
+}
+function step(G, dt) {
+  G.t += dt;
+  if (G.phase === 'spawn') {
+    G.spawnLeft -= dt;
+    for (const p of G.players) if (p.bot && p.spawn < 0 && G.t >= p.spawnAt) botSpawn(G, p);
+    if (G.spawnLeft <= 0) startPlay(G);
+    return;
+  }
+  G.playT += dt;
+  let any = false;
+  for (const r of G.regs) {
+    if (r.done) { any = true; continue; }
+    // chemin coupé devant soi : l'ordre est annulé, la troupe s'arrête à la dernière tuile encore à soi
+    for (let k = r.seg + 1; k < r.path.length - 1; k++) {
+      if (G.tiles[r.path[k]].owner === r.owner) continue;
+      let i = r.seg; while (i >= 0 && G.tiles[r.path[i]].owner !== r.owner) i--;
+      if (!r.rally) noteTo(G, r.owner, 'Chemin coupé : la troupe s\'arrête', 'warn', i >= 0 ? r.path[i] : -1);
+      if (i < 0) { r.done = true; any = true; break; }
+      r.path = r.path.slice(0, i + 1); r.atk = false; r.gift = false;
+      if (r.seg >= r.path.length - 1) { r.seg = r.path.length - 1; r.t = 0; }
+      break;
+    }
+    if (r.done) continue;
+    r.t += dt * slowAt(G, r);
+    while (r.t >= CFG.HEX_TIME && r.seg < r.path.length - 1) { r.t -= CFG.HEX_TIME; r.seg++; }
+    if (r.seg >= r.path.length - 1) { r.done = true; any = true; emit(G, { type: 'arrived', reg: r }); arrive(G, r); }
+  }
+  if (any) G.regs = G.regs.filter(r => !r.done);
+  // démolitions en cours (annulées si la tuile est attaquée)
+  for (const t of G.tiles) if (t.b && t.b.demo > 0) {
+    if (t.siege) { delete t.b.demo; noteTo(G, t.owner, 'Démolition annulée : bâtiment attaqué', 'warn', t.id); continue; }
+    t.b.demo -= dt;
+    if (t.b.demo <= 0) { const nm = BLD[t.b.t].name; dropRalliesTo(G, t, -1); t.b = null; emit(G, { type: 'razed', tile: t.id }); noteTo(G, t.owner, `${nm} démoli`, 'info', t.id); }
+  }
+  // chantiers : la construction prend du temps, les améliorations sont immédiates
+  for (const t of G.tiles) if (t.b && t.b.con > 0) {
+    t.b.con -= dt;
+    if (t.b.con <= 0) { t.b.con = 0; if (t.owner >= 0) emit(G, { type: 'built', tile: t.id, by: t.owner }); noteTo(G, t.owner, `${BLD[t.b.t].name} terminé${t.b.t === 'tower' ? 'e' : ''}`, 'good', t.id); }
+  }
+  if (G.strikes && G.strikes.length) {
+    for (const k of G.strikes) if (G.t >= k.at && k.atomic) {
+      // explosion nucléaire : bâtiments, garnisons, assauts et colonnes rasés sur la tuile et ses 6 voisines (les QG résistent)
+      const c = G.tiles[k.tile]; let killed = 0;
+      for (const t of G.tiles) {
+        if (hexDist(t, c) > 1 || t.type === 'eau' || (t.b && t.b.t === 'hq')) continue;
+        killed += t.troops + t.golems; if (t.siege) killed += t.siege.n + t.siege.g;
+        if (t.b) { dropRalliesTo(G, t, -1); t.b = null; }
+        t.troops = 0; t.lancers = 0; t.golems = 0; t.mages = 0; t.hurt = 0; t.siege = null;
+        for (const r of G.regs) if (!r.done && regTile(G, r) === t) { killed += r.n + r.g; r.done = true; }
+      }
+      G.regs = G.regs.filter(r => !r.done);
+      emit(G, { type: 'atomicHit', tile: c.id, k: killed });
+      k.done = true;
+    }
+    for (const k of G.strikes) if (G.t >= k.at && !k.done) {
+      const t = G.tiles[k.tile], P = G.players[k.by];
+      if (t.b && t.b.t !== 'hq') {
+        const name = BLD[t.b.t].name, victim = t.owner;
+        t.b = null; dropRalliesTo(G, t, -1);
+        const killed = t.troops + t.golems; t.hurt = 0; t.troops = 0; t.lancers = 0; t.golems = 0; t.mages = 0;
+        noteTo(G, victim, `${P.name} a pulvérisé votre ${name.toLowerCase()} et ses ${killed} soldats au plasma !`, 'bad', t.id);
+        emit(G, { type: 'plasmaHit', tile: t.id, k: killed });
+      }
+      k.done = true;
+    }
+    G.strikes = G.strikes.filter(k => !k.done);
+  }
+  if (G.burns.length) { G.burns = G.burns.filter(b => b.until > G.t); if (burnTick(G, dt)) G.regs = G.regs.filter(r => !r.done); }
+  if (towers(G, dt)) G.regs = G.regs.filter(r => !r.done);
+  for (const t of G.tiles) if (t.siege) battleStep(G, t, dt);
+  G.cycleT += dt;
+  while (G.cycleT >= CFG.CYCLE) { G.cycleT -= CFG.CYCLE; produce(G); }
+  for (const p of G.players) {
+    if (!p.bot || !p.alive) continue;
+    p.ai.next -= dt;
+    if (p.ai.next <= 0) { p.ai.next = G.diff.think * (0.75 + 0.5 * G.R()); botThink(G, p); }
+    p.ai.ally -= dt;
+    if (p.ai.ally <= 0) { p.ai.ally = 25 + G.R() * 35; botDiplomacy(G, p); }
+  }
+  G.winCheck -= dt;
+  if (G.winCheck <= 0) { G.winCheck = 0.5; cutOff(G); computeWalls(G); checkEnd(G); }
+}
+
+/* ---------- IA des bots ---------- */
+// envoie golems puis régiments de soldats jusqu'à couvrir `need` (en puissance)
+function dispatch(G, p, src, dst, need, keepN, rc, order) {
+  let sent = 0;
+  if (src.golems > 0 && need > 0) {
+    const k = Math.min(src.golems, Math.max(1, Math.ceil(need / GP)));
+    if (canOrder(G, p.id, order) && launch(G, p.id, src, dst.id, 0, rc, false, k, order)) { sent += k * GP; need -= k * GP; }
+  }
+  const avail = src.troops - Math.max(keepN, CFG.MIN_GARRISON);
+  if (need > 0 && avail >= CFG.MIN_CAPTURE) {
+    const n = Math.min(avail, Math.max(CFG.MIN_CAPTURE, Math.ceil(need)));
+    if (send(G, p.id, src.id, dst.id, n, rc, 0, order)) sent += n;
+  }
+  return sent;
+}
+function botThink(G, p) {
+  const D = G.diff, my = [];
+  for (const t of G.tiles) if (t.owner === p.id) my.push(t);
+  if (!my.length) return;
+  const ctx = { my, e: econ(G, p), targeted: new Set(), enemyAdj: new Set(), hq: G.tiles[p.hq] };
+  for (const r of G.regs) if (r.owner === p.id && !r.done && !r.rally) ctx.targeted.add(r.path[r.path.length - 1]);
+  for (const t of G.tiles) if (t.siege && t.siege.by === p.id) ctx.targeted.add(t.id);
+  for (const t of my) for (const j of t.nb) { const u = G.tiles[j]; if (u.owner >= 0 && u.owner !== p.id && !allied(G, p.id, u.owner)) { ctx.enemyAdj.add(t.id); break; } }
+  // réserve du QG selon la menace
+  let threat = 0;
+  for (const u of G.tiles) if (u.owner >= 0 && u.owner !== p.id && !allied(G, p.id, u.owner) && hexDist(u, ctx.hq) <= 3) threat += power(u);
+  for (const r of G.regs) if (r.owner !== p.id && hexDist(G.tiles[r.path[r.path.length - 1]], ctx.hq) <= 1) threat += regPow(r);
+  const base = G.playT < 30 ? 0 : Math.min(10, 4 + Math.floor(G.playT / 90));
+  ctx.hqKeep = Math.max(base, Math.ceil(threat * 1.1 / FX.hqDef(ctx.hq.b.lvl)) + 1);
+  const MIN = CFG.MIN_GARRISON;
+  ctx.keep = t => Math.max(MIN, t === ctx.hq ? ctx.hqKeep : (t.b && t.b.t === 'bastion' ? Math.floor(t.troops * D.keep) : 0));
+  if (G.R() < D.econ) botEconomy(G, p, ctx);
+  botDefend(G, p, ctx);
+  botFocus(G, p, ctx);
+  ctx.full = G.playT > 60 && ctx.e.pop > ctx.e.cap * 0.85;
+  if (G.playT > D.aggro || ctx.full) { botAttack(G, p, ctx); if (ctx.full) botAttack(G, p, ctx); }
+  botExpand(G, p, ctx);
+  botConsolidate(G, p, ctx);
+  botSpells(G, p, ctx);
+}
+// sorts des bots : plasma sur un bâtiment de front, foudre sur la plus grosse armée voisine, terre brûlée devant une attaque
+function botSpells(G, p, ctx) {
+  const L = spellLevel(G, p.id); if (!L || G.R() > 0.5) return;
+  for (const t of ctx.my) if (t.b && t.b.t === 'arcane' && canBuyMage(G, p.id, t.id) && G.R() < 0.5) buyMage(G, p.id, t.id);
+  for (const sp of ['atomic', 'plasma', 'bolt', 'burn']) if (p.potions[sp] < 1 && canBuyPotion(G, p.id, sp)) { buyPotion(G, p.id, sp); break; }
+  const foe = u => u.owner >= 0 && u.owner !== p.id && !allied(G, p.id, u.owner);
+  if (p.potions.atomic > 0) {
+    let best = null, bs = 40;
+    for (const u of G.tiles) {
+      if (!foe(u) || !canCast(G, p.id, 'atomic', u.id) || !nearOwn(G, p.id, u, 4)) continue;
+      let sc = 0, mine = false;
+      for (const v of G.tiles) if (hexDist(v, u) <= 1) { if (v.owner === p.id) mine = true; else if (foe(v)) sc += power(v) + (v.b && v.b.t !== 'hq' ? 15 : 0); }
+      if (!mine && sc > bs) { bs = sc; best = u; }
+    }
+    if (best && cast(G, p.id, 'atomic', best.id)) return;
+  }
+  if (p.potions.plasma > 0) {
+    let best = null, bs = 0;
+    for (const u of G.tiles) if (foe(u) && u.b && u.b.t !== 'hq' && !u.b.con) { const sc = { bastion: 5, tower: 5, barracks: 4, arcane: 4 }[u.b.t] || 2; if (sc > bs && canCast(G, p.id, 'plasma', u.id) && nearOwn(G, p.id, u, 4)) { bs = sc; best = u; } }
+    if (best && cast(G, p.id, 'plasma', best.id)) return;
+  }
+  if (p.potions.bolt > 0) {
+    let best = null, bs = 15;
+    for (const u of G.tiles) if (foe(u) && power(u) > bs && canCast(G, p.id, 'bolt', u.id) && nearOwn(G, p.id, u, 4)) { bs = power(u); best = u; }
+    if (best && cast(G, p.id, 'bolt', best.id)) return;
+  }
+  if (p.potions.burn > 0) {
+    for (const r of G.regs) {
+      if (r.done || !foe({ owner: r.owner }) || regPow(r) < 15) continue;
+      const dst = G.tiles[r.path[r.path.length - 1]]; if (dst.owner !== p.id) continue;
+      const u = G.tiles[r.path[Math.min(r.path.length - 1, r.seg + 1)]];
+      if (cast(G, p.id, 'burn', u.id)) return;
+    }
+  }
+}
+function botEconomy(G, p, ctx) {
+  const { my, e } = ctx; let acts = 0;
+  const free = t => !t.b && !t.siege;
+  // 0. première caserne dès que possible (sinon le blé ne sert à rien)
+  if (!(e.bld.barracks) && my.length >= 2) {
+    const c = my.filter(t => free(t)).sort((a, b) => (a.type === 'plaine' ? 0 : a.type === 'pierre' ? 1 : 2) - (b.type === 'plaine' ? 0 : b.type === 'pierre' ? 1 : 2))[0];
+    if (c && build(G, p.id, c.id, 'barracks')) acts++;
+  }
+  // 1. moulins (le blé nourrit les casernes) puis carrières
+  for (const type of (p.s < 10 && (e.bld.quarry || 0) < 2 ? ['quarry', 'mill'] : ['mill', 'quarry'])) {
+    const terr = type === 'quarry' ? 'pierre' : 'ble';
+    for (const t of my) {
+      if (acts >= 2) return;
+      if (t.type === terr && free(t) && build(G, p.id, t.id, type)) acts++;
+    }
+  }
+  // 2. caserne : une pour ~10 tuiles, tant que l'armée n'est pas au plafond
+  const netW = e.cap - e.pop, nb = e.bld.barracks || 0;
+  if (nb < 1 + Math.floor(my.length / 10) && e.pop < e.cap * 0.8 && nb < 12) {
+    const c = my.filter(t => free(t)).sort((a, b) => (a.type === 'plaine' ? 0 : 4) + hexDist(a, ctx.hq) - (b.type === 'plaine' ? 0 : 4) - hexDist(b, ctx.hq))[0];
+    if (c && build(G, p.id, c.id, 'barracks')) acts++;
+  }
+  // 3. bastion sur le front
+  const nbas = e.bld.bastion || 0;
+  if (ctx.enemyAdj.size && nbas < 1 + Math.floor(my.length / 10)) {
+    let best = null, bs = -1;
+    for (const id of ctx.enemyAdj) {
+      const t = G.tiles[id];
+      if (!free(t)) continue;
+      if (my.some(u => u.b && u.b.t === 'bastion' && hexDist(u, t) <= 2)) continue; // les zones ne se cumulent pas
+      const sc = t.troops + (t.type === 'plaine' ? 6 : 0) + 10 / (1 + hexDist(t, ctx.hq));
+      if (sc > bs) { bs = sc; best = t; }
+    }
+    if (best && build(G, p.id, best.id, 'bastion')) acts++;
+  }
+  // 3b. tour sur le front, hors de portée d'une autre tour
+  const ntw = e.bld.tower || 0;
+  if (ctx.enemyAdj.size && ntw < Math.floor(my.length / 12) && p.s >= 20) {
+    let best = null, bs = -1;
+    for (const id of ctx.enemyAdj) {
+      const t = G.tiles[id];
+      if (!free(t) || my.some(u => u.b && u.b.t === 'tower' && hexDist(u, t) <= 2)) continue;
+      const sc = t.troops + 10 / (1 + hexDist(t, ctx.hq)) + G.R() * 3;
+      if (sc > bs) { bs = sc; best = t; }
+    }
+    if (best && build(G, p.id, best.id, 'tower')) acts++;
+  }
+  // 3c. usine à sorts une fois installé
+  if (!e.bld.arcane && my.length >= 18 && p.s >= 70 && p.w >= 50) {
+    const c = my.filter(t => free(t) && !ctx.enemyAdj.has(t.id)).sort((a, b) => hexDist(a, ctx.hq) - hexDist(b, ctx.hq))[1];
+    if (c && build(G, p.id, c.id, 'arcane')) acts++;
+  }
+  // 4. améliorations : la moins chère pondérée par l'intérêt
+  const ups = [];
+  for (const t of my) {
+    if (!upgradable(t)) continue;
+    const c = upCost(t.b.t, t.b.lvl);
+    const wgt = { hq: 0.7, quarry: 0.8, mill: netW < 15 ? 0.6 : 1.2, barracks: netW > 15 ? 1 : 2.5, bastion: ctx.enemyAdj.has(t.id) ? 1.1 : 3, tower: ctx.enemyAdj.has(t.id) ? 1.2 : 2.5, arcane: 1.6 }[t.b.t] || 2;
+    ups.push({ t, sc: (c.w + c.s) * wgt });
+  }
+  ups.sort((a, b) => a.sc - b.sc);
+  for (const u of ups) { if (acts >= 3) break; if (upgrade(G, p.id, u.t.id)) acts++; }
+}
+function botDiplomacy(G, p) {
+  // rupture opportuniste : allié voisin bien plus faible
+  for (const o of G.players) {
+    if (!o.alive || !allied(G, p.id, o.id)) continue;
+    const adj = G.tiles.some(t => t.owner === p.id && t.nb.some(j => G.tiles[j].owner === o.id));
+    if (adj && p.tiles > o.tiles * 2.2 && G.R() < 0.25) { breakAlly(G, p.id, o.id); return; }
+  }
+  if (allyCount(G, p.id) >= 2 || G.R() < 0.4) return;
+  const cands = G.players.filter(o => o.alive && o.id !== p.id && !allied(G, p.id, o.id) && !isTraitor(G, o.id) && !(p.ai.wronged && p.ai.wronged[o.id]));
+  if (!cands.length) return;
+  const o = cands[Math.floor(G.R() * cands.length)];
+  if (!o.bot && G.props.some(x => x.from === p.id)) return;
+  proposeAlly(G, p.id, o.id);
+}
+function botExpand(G, p, ctx) {
+  let sends = 0;
+  const srcs = ctx.my.filter(t => t.troops >= CFG.MIN_GARRISON + 5).sort((a, b) => b.troops - a.troops);
+  for (const s of srcs) {
+    if (sends >= G.diff.sends) break;
+    if (s.troops - ctx.keep(s) < 5) continue;
+    const rc = reach(G, s);
+    let best = -1, bs = -1e9;
+    for (const j of rc.targets) {
+      const u = G.tiles[j];
+      if (u.owner !== -1 || u.siege || ctx.targeted.has(j)) continue;
+      const val = (u.type === 'ble' ? 3 : u.type === 'pierre' ? 3.3 : 1.2) + (u.b ? 2 : 0) + G.R() * 0.8;
+      const sc = val - rc.dist.get(j) * 0.9;
+      if (sc > bs) { bs = sc; best = j; }
+    }
+    if (best < 0) continue;
+    let n = s.troops - ctx.keep(s) >= CFG.CAPTURE_COST + CFG.MIN_GARRISON ? CFG.CAPTURE_COST + CFG.MIN_GARRISON : CFG.MIN_CAPTURE;
+    n += towerThreat(G, p.id, G.tiles[best]); // marge contre les tours ennemies à portée
+    if (n > s.troops - ctx.keep(s) && n > CFG.CAPTURE_COST) continue;
+    if (send(G, p.id, s.id, best, n, rc)) { ctx.targeted.add(best); sends++; }
+  }
+}
+function botDefend(G, p, ctx) {
+  for (const t of ctx.my) {
+    const s = t.siege;
+    if (!s || s.by === p.id) continue;
+    const d = defense(G, t);
+    if (s.ap * 1.1 < d.D) continue;
+    const remain = s.dur - s.t;
+    const sp = s.ap;
+    let need = Math.ceil((sp * 1.15 - d.D) / Math.max(1, d.eff)) + 1;
+    for (const src of ctx.my) {
+      if (need <= 0) break;
+      if (src === t || (src.troops < CFG.MIN_GARRISON + 5 && !src.golems) || hexDist(src, t) * CFG.HEX_TIME > remain) continue;
+      const rc = reach(G, src), dd = rc.dist.get(t.id);
+      if (dd === undefined || dd * CFG.HEX_TIME > remain - 0.1) continue;
+      need -= dispatch(G, p, src, t, need, t === ctx.hq ? CFG.MIN_GARRISON : ctx.keep(src), rc);
+    }
+  }
+}
+function botAttack(G, p, ctx) {
+  ctx.order = newOrder(G);
+  const D = G.diff, cand = new Set();
+  for (const id of ctx.enemyAdj) for (const j of G.tiles[id].nb) {
+    const u = G.tiles[j];
+    if (u.owner >= 0 && u.owner !== p.id && !allied(G, p.id, u.owner) && !ctx.targeted.has(j)) cand.add(j);
+  }
+  if (!cand.size) return;
+  let best = null, bs = -1e9, bestNeed = 0;
+  for (const j of cand) {
+    const u = G.tiles[j], d = defense(G, u);
+    const need = Math.ceil(d.D * (ctx.full ? Math.min(D.margin, 1.12) : D.margin)) + 3;
+    let avail = 0;
+    for (const s of ctx.my) if (hexDist(s, u) <= 3) avail += Math.max(0, s.troops - ctx.keep(s)) + GP * s.golems;
+    if (avail < need) continue;
+    const val = 2 + (u.type !== 'plaine' ? 1 : 0) + (u.b ? (u.b.t === 'hq' ? 30 : 2) : 0);
+    const sc = val * 10 / (need + 10) + G.R();
+    if (sc > bs) { bs = sc; best = u; bestNeed = need; }
+  }
+  if (ctx.focus && cand.has(ctx.focus.id)) {
+    const d = defense(G, ctx.focus), need = Math.ceil(d.D * (ctx.full ? Math.min(D.margin, 1.12) : D.margin)) + 3;
+    let avail = 0;
+    for (const s of ctx.my) if (hexDist(s, ctx.focus) <= 3) avail += Math.max(0, s.troops - ctx.keep(s)) + GP * s.golems;
+    if (avail >= need) { best = ctx.focus; bestNeed = need; p.ai.focus = null; }
+  }
+  if (!best) return;
+  const srcs = ctx.my.filter(s => hexDist(s, best) <= 3 && (s.troops - ctx.keep(s) >= 5 || s.golems > 0)).sort((a, b) => hexDist(a, best) - hexDist(b, best));
+  let left = bestNeed;
+  for (const s of srcs) {
+    if (left <= 0) break;
+    const rc = reach(G, s), dd = rc.dist.get(best.id);
+    if (dd === undefined || dd > 3) continue;
+    left -= dispatch(G, p, s, best, left, ctx.keep(s), rc, ctx.order);
+  }
+  ctx.targeted.add(best.id);
+}
+function botFocus(G, p, ctx) {
+  // cible stratégique : on choisit une tuile ennemie et on masse les troupes à côté
+  const ai = p.ai;
+  let f = ai.focus != null ? G.tiles[ai.focus] : null;
+  if (!f || f.owner < 0 || f.owner === p.id || allied(G, p.id, f.owner) || G.t > ai.focusUntil || !f.nb.some(j => G.tiles[j].owner === p.id)) {
+    f = null; let bs = -1e9;
+    for (const id of ctx.enemyAdj) for (const j of G.tiles[id].nb) {
+      const u = G.tiles[j];
+      if (u.owner < 0 || u.owner === p.id || allied(G, p.id, u.owner)) continue;
+      const d = defense(G, u).D;
+      const val = 2 + (u.type !== 'plaine' ? 1 : 0) + (u.b ? (u.b.t === 'hq' ? 25 : 3) : 0);
+      const sc = val * 20 / (d + 20) + G.R();
+      if (sc > bs) { bs = sc; f = u; }
+    }
+    ai.focus = f ? f.id : null; ai.focusUntil = G.t + 45;
+  }
+  ctx.focus = f;
+  ctx.stage = null;
+  if (f) {
+    let bs = -1;
+    for (const j of f.nb) { const u = G.tiles[j]; if (u.owner === p.id) { const sc = power(u) + (u.b && u.b.t === 'bastion' ? 30 : 0); if (sc > bs) { bs = sc; ctx.stage = u; } } }
+  }
+}
+function botConsolidate(G, p, ctx) {
+  // pas de front ennemi : le surplus du QG et des casernes part vers la frontière pour s'étendre
+  if (!ctx.enemyAdj.size) {
+    const front = ctx.my.filter(t => t.nb.some(j => G.tiles[j].owner < 0 && G.tiles[j].type !== 'eau'));
+    for (const s of ctx.my) {
+      if (!s.b || (s.b.t !== 'hq' && s.b.t !== 'barracks') || front.includes(s)) continue;
+      const avail = s.troops - ctx.keep(s);
+      if (avail < 6 || !front.length) continue;
+      const dest = front.reduce((a, b) => hexDist(a, s) <= hexDist(b, s) ? a : b);
+      send(G, p.id, s.id, dest.id, avail);
+    }
+    return;
+  }
+  let dest = ctx.stage, ds = -1;
+  if (!dest || G.R() < 0.3) for (const id of ctx.enemyAdj) {
+    const t = G.tiles[id]; let th = 0;
+    for (const j of t.nb) { const u = G.tiles[j]; if (u.owner >= 0 && u.owner !== p.id && !allied(G, p.id, u.owner)) th += power(u) + 5; }
+    const sc = th + (t.b && t.b.t === 'bastion' ? 40 : 0) + G.R() * 5;
+    if (sc > ds) { ds = sc; dest = t; }
+  }
+  if (!dest) return;
+  let moves = 0;
+  const srcs = ctx.my.slice().sort((a, b) => (b.b && (b.b.t === 'hq' || b.b.t === 'barracks') ? 1 : 0) - (a.b && (a.b.t === 'hq' || a.b.t === 'barracks') ? 1 : 0));
+  for (const s of srcs) {
+    if (moves >= 3) break;
+    if (s === dest || ctx.enemyAdj.has(s.id)) continue;
+    if (ctx.stage && hexDist(s, ctx.focus) <= 2 && dest === ctx.stage) continue;
+    if (s.golems > 0 && canOrder(G, p.id) && launch(G, p.id, s, dest.id, 0, reach(G, s), false, s.golems)) { moves++; continue; }
+    const avail = s.troops - ctx.keep(s);
+    if (avail < 6) continue;
+    if (send(G, p.id, s.id, dest.id, avail)) moves++;
+  }
+}
+
+return { canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
+  reach, send, defense, zoneBastion, econ, build, canBuild, canPlace, upgrade, canUpgrade, upgradable, upCost, afford, botThink,
+  terrainName, BIOME, seaLinked, allied, isTraitor, proposeAlly, answerAlly, breakAlly, setRally, activeOrders, activeAttacks, canOrder, newOrder, isCoast };
+})();
+if (typeof module !== 'undefined') module.exports = TC;
