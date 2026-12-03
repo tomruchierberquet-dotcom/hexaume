@@ -10,9 +10,59 @@ const PORT = process.env.PORT || 3000;
 const INDEX = path.join(__dirname, 'public', 'index.html');
 const MAX_PLAYERS = 8, TICK = 0.05, SEND_EVERY = 4; // 20 pas/s, état envoyé 5 fois/s
 
+/* ---------- statistiques d'utilisation (page /admin, protégée par ADMIN_KEY) ---------- */
+const STATS_FILE = process.env.STATS_FILE || path.join(__dirname, 'stats.json');
+const day = () => new Date().toISOString().slice(0, 10);
+let stats = { since: Date.now(), visits: 0, games: 0, players: 0, peakOnline: 0, daily: {}, recent: [], visitors: {} };
+try { stats = Object.assign(stats, JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'))); } catch (e) {}
+const today = () => (stats.daily[day()] = stats.daily[day()] || { visits: 0, visitors: 0, games: 0, players: 0 });
+function countVisit(req) {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  const h = crypto.createHash('sha256').update(ip + day()).digest('hex').slice(0, 16); // anonymisé, renouvelé chaque jour
+  stats.visits++; today().visits++;
+  if (!stats.visitors[h]) { stats.visitors[h] = day(); today().visitors++; }
+}
+function online() { let n = 0; for (const r of rooms.values()) n += r.clients.length; return n + lobbyless.size; }
+const lobbyless = new Set(); // connectés au serveur, pas encore dans un salon
+setInterval(() => {
+  const d = day(); for (const k in stats.visitors) if (stats.visitors[k] !== d) delete stats.visitors[k];
+  fs.writeFile(STATS_FILE, JSON.stringify(stats), () => {});
+}, 60000);
+function adminPage() {
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  const live = [...rooms.values()].map(r => `<tr><td>${r.code}</td><td>${r.started ? (r.G && r.G.phase === 'spawn' ? 'placement' : 'en jeu') : 'salon'}</td><td>${r.clients.map(c => esc(c.name)).join(', ')}</td><td>${r.started && r.G ? Math.round(r.G.playT / 60) + ' min' : '–'}</td></tr>`).join('') || '<tr><td colspan="4">Aucune partie en cours</td></tr>';
+  const days = Object.keys(stats.daily).sort().reverse().slice(0, 14).map(d => { const x = stats.daily[d]; return `<tr><td>${d}</td><td>${x.visits}</td><td>${x.visitors}</td><td>${x.games}</td><td>${x.players}</td></tr>`; }).join('');
+  const rec = stats.recent.slice(0, 25).map(g => `<tr><td>${new Date(g.at).toLocaleString('fr-FR', { timeZone: 'Europe/Paris' })}</td><td>${g.humans.map(esc).join(', ')}</td><td>${g.bots}</td><td>${g.dur != null ? Math.round(g.dur / 60) + ' min' : 'en cours'}</td><td>${g.winner ? esc(g.winner) : '–'}</td></tr>`).join('') || '<tr><td colspan="5">Aucune partie</td></tr>';
+  return `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Hexaume — statistiques</title>
+<style>body{font:15px system-ui,sans-serif;background:#14181f;color:#e8e4da;margin:0;padding:16px}h1{font:700 22px Georgia,serif;margin:0 0 4px}h2{font:600 15px system-ui;margin:22px 0 8px;color:#f5c542}small{color:#8a93a0}
+.k{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.k div{background:#1f2530;border-radius:10px;padding:12px}.k b{display:block;font-size:26px}.k span{color:#8a93a0;font-size:12.5px}
+table{width:100%;border-collapse:collapse;background:#1f2530;border-radius:10px;overflow:hidden}td,th{padding:8px 10px;text-align:left;border-bottom:1px solid #2c3442;font-size:13.5px}th{color:#8a93a0;font-weight:500}</style></head><body>
+<h1>Hexaume — statistiques</h1><small>Mise à jour toutes les 15 s · compteurs depuis le ${new Date(stats.since).toLocaleDateString('fr-FR')}</small>
+<h2>En ce moment</h2><div class="k"><div><b>${online()}</b><span>joueurs connectés</span></div><div><b>${[...rooms.values()].filter(r => r.started).length}</b><span>parties en cours</span></div><div><b>${stats.peakOnline}</b><span>record de connectés</span></div></div>
+<h2>Aujourd'hui</h2><div class="k"><div><b>${today().visits}</b><span>ouvertures du jeu</span></div><div><b>${today().visitors}</b><span>visiteurs différents</span></div><div><b>${today().games}</b><span>parties en ligne</span></div><div><b>${today().players}</b><span>joueurs en ligne</span></div></div>
+<h2>Au total</h2><div class="k"><div><b>${stats.visits}</b><span>ouvertures du jeu</span></div><div><b>${stats.games}</b><span>parties en ligne</span></div><div><b>${stats.players}</b><span>participations</span></div></div>
+<h2>Salons et parties en cours</h2><table><tr><th>Code</th><th>État</th><th>Joueurs</th><th>Durée</th></tr>${live}</table>
+<h2>Dernières parties</h2><table><tr><th>Début</th><th>Joueurs</th><th>Bots</th><th>Durée</th><th>Vainqueur</th></tr>${rec}</table>
+<h2>14 derniers jours</h2><table><tr><th>Jour</th><th>Ouvertures</th><th>Visiteurs</th><th>Parties</th><th>Joueurs</th></tr>${days}</table>
+</body></html>`;
+}
+function adminOk(req) {
+  const key = process.env.ADMIN_KEY; if (!key) return false;
+  const m = /^Basic (.+)$/.exec(req.headers.authorization || ''); if (!m) return false;
+  const pass = Buffer.from(m[1], 'base64').toString().split(':').slice(1).join(':');
+  const a = Buffer.from(pass), b = Buffer.from(key);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 /* ---------- serveur HTTP ---------- */
 const server = http.createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200); res.end('ok'); return; }
+  if (req.url.split('?')[0] === '/admin') {
+    if (!process.env.ADMIN_KEY) { res.writeHead(404); res.end('Introuvable'); return; }
+    if (!adminOk(req)) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Hexaume admin", charset="UTF-8"' }); res.end('Accès réservé'); return; }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }); res.end(adminPage()); return;
+  }
+  if (req.url.split('?')[0] === '/') countVisit(req);
   if (req.url === '/dbg' && process.env.DEBUG) { res.writeHead(200); res.end(JSON.stringify([...rooms.values()].map(r => ({ code: r.code, started: r.started, phase: r.G && r.G.phase, t: r.G && r.G.t, left: r.G && r.G.spawnLeft, ready: r.clients.map(c => c.ready + ':' + c.pid) })))); return; }
   fs.readFile(INDEX, (err, data) => {
     if (err) { res.writeHead(500); res.end('index.html manquant'); return; }
@@ -29,6 +79,7 @@ server.on('upgrade', (req, socket) => {
   socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
   socket.setNoDelay(true);
   const c = { socket, buf: Buffer.alloc(0), name: 'Joueur', room: null, pid: -1, ready: false, orders: new Map(), alive: true };
+  lobbyless.add(c); stats.peakOnline = Math.max(stats.peakOnline, online());
   socket.on('data', d => { c.buf = Buffer.concat([c.buf, d]); readFrames(c); });
   socket.on('close', () => drop(c));
   socket.on('error', () => drop(c));
@@ -69,17 +120,17 @@ function lobby(r) {
 function joinRoom(c, r) {
   if (r.started) return sendTo(c, { t: 'err', msg: 'La partie a déjà commencé.' });
   if (r.clients.length >= MAX_PLAYERS) return sendTo(c, { t: 'err', msg: 'Salon complet.' });
-  leave(c); c.room = r; r.clients.push(c); lobby(r);
+  leave(c); lobbyless.delete(c); c.room = r; r.clients.push(c); lobby(r);
   if (r.pub && r.clients.length >= MAX_PLAYERS) startRoom(r);
 }
 function leave(c) {
   const r = c.room; if (!r) return;
-  r.clients = r.clients.filter(x => x !== c); c.room = null;
+  r.clients = r.clients.filter(x => x !== c); c.room = null; if (c.alive) lobbyless.add(c);
   if (r.started && r.G && c.pid >= 0) { const p = r.G.players[c.pid]; if (p && !p.bot) { p.bot = true; p.name += ' (bot)'; } } // un joueur parti est remplacé par un bot
-  if (!r.clients.length) { clearInterval(r.timer); rooms.delete(r.code); return; }
+  if (!r.clients.length) { clearInterval(r.timer); rooms.delete(r.code); if (r.rec && r.rec.dur == null) r.rec.dur = r.G ? r.G.playT : 0; return; }
   if (!r.started) lobby(r);
 }
-function drop(c) { if (!c.alive) return; c.alive = false; leave(c); }
+function drop(c) { if (!c.alive) return; c.alive = false; lobbyless.delete(c); leave(c); }
 
 function startRoom(r) {
   if (r.started) return;
@@ -93,6 +144,9 @@ function startRoom(r) {
   r.last = new Map(); r.wallsSig = '';
   broadcast(r, true);
   r.timer = setInterval(() => tickRoom(r), TICK * 1000);
+  r.rec = { at: Date.now(), humans: names, bots: nb, dur: null, winner: null };
+  stats.recent.unshift(r.rec); stats.recent = stats.recent.slice(0, 100);
+  stats.games++; stats.players += names.length; today().games++; today().players += names.length;
 }
 const mapArr = (arr, pid) => arr.map((_, i) => arr[M(i, pid)]);
 const M = (id, pid) => id === pid ? 0 : id === 0 ? pid : id; // vue de chaque joueur : il est toujours le joueur 0
@@ -101,6 +155,7 @@ function tickRoom(r) {
   const G = r.G;
   if (G.phase === 'spawn' && r.clients.length && r.clients.every(c => c.ready && G.players[c.pid].spawn >= 0)) G.spawnLeft = Math.min(G.spawnLeft, 0);
   TC.step(G, TICK);
+  if (G.winner >= 0 && r.rec && !r.rec.winner) { r.rec.winner = G.players[G.winner].name; r.rec.dur = G.playT; }
   r.events = (r.events || []).concat(G.events.splice(0));
   if (++r.tick % SEND_EVERY === 0) broadcast(r, false);
 }
