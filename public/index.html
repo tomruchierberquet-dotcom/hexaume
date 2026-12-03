@@ -275,7 +275,7 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--gold);outline-o
     <button class="seal" id="mPlay"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 20L18 6M20 20L6 6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M16 4h4v4M8 4H4v4" fill="none" stroke="currentColor" stroke-width="2"/></svg>Jouer</button>
     <div id="mOnline" class="online">
       <div class="osep"><span>En ligne avec des amis</span></div>
-      <div class="orow"><button class="obtn" id="mQuick">Partie rapide</button><button class="obtn" id="mCreate">Créer un salon</button></div>
+      <div class="orow"><button class="obtn" id="mCreate">Créer un salon</button></div>
       <div class="orow"><input id="mCode" maxlength="4" placeholder="CODE" autocomplete="off" autocapitalize="characters"><button class="obtn" id="mJoin">Rejoindre</button></div>
       <p class="ooff">Le jeu à plusieurs fonctionne depuis l’adresse en ligne du jeu.</p>
     </div>
@@ -3942,7 +3942,6 @@ function mpAdvance(dt) {
   G.playT += dt; G.cycleT = (G.cycleT + dt) % CFG.CYCLE;
   for (const r of G.regs) { r.t += dt; while (r.t >= CFG.HEX_TIME && r.seg < r.path.length - 1) { r.t -= CFG.HEX_TIME; r.seg++; } if (r.seg >= r.path.length - 1) r.t = 0; }
 }
-$('#mQuick').addEventListener('click', () => mpConnect(() => mpSend({ t: 'quick' })));
 $('#mCreate').addEventListener('click', () => mpConnect(() => mpSend({ t: 'create', bots: true })));
 $('#mJoin').addEventListener('click', () => { const code = ($('#mCode').value || '').trim().toUpperCase(); if (code.length !== 4) { toast('Entrez le code à 4 lettres du salon.', 'warn'); return; } mpConnect(() => mpSend({ t: 'join', code })); });
 $('#lbBotsIn').addEventListener('change', e => mpSend({ t: 'bots', on: e.target.checked }));
