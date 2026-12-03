@@ -1,4 +1,4 @@
-/* Hexaume — serveur multijoueur (Node.js, sans dépendance)
+/* Hexaume — serveur multijoueur (Node.js ; seule dépendance : pg pour la base de statistiques)
  * - sert le jeu (public/index.html)
  * - salons privés (code à 4 lettres) et parties rapides publiques complétées par des bots
  * - la partie tourne ici (moteur partagé engine.js) ; les joueurs envoient leurs actions, le serveur renvoie l'état
@@ -14,7 +14,35 @@ const MAX_PLAYERS = 8, TICK = 0.05, SEND_EVERY = 4; // 20 pas/s, état envoyé 5
 const STATS_FILE = process.env.STATS_FILE || path.join(__dirname, 'stats.json');
 const day = () => new Date().toISOString().slice(0, 10);
 let stats = { since: Date.now(), visits: 0, games: 0, players: 0, peakOnline: 0, daily: {}, recent: [], visitors: {} };
-try { stats = Object.assign(stats, JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'))); } catch (e) {}
+/* sauvegarde : base Postgres si DATABASE_URL est défini (garde l'historique), sinon fichier local */
+let db = null, store = 'fichier local';
+if (process.env.DATABASE_URL) {
+  try {
+    const { Pool } = require('pg');
+    db = new Pool({ connectionString: process.env.DATABASE_URL, max: 2, ssl: /render\.com/.test(process.env.DATABASE_URL) ? { rejectUnauthorized: false } : undefined });
+    db.on('error', e => console.error('base :', e.message));
+  } catch (e) { console.error('module pg absent, sauvegarde en fichier'); }
+}
+async function loadStats() {
+  if (db) {
+    try {
+      await db.query('CREATE TABLE IF NOT EXISTS hexaume_stats (id int PRIMARY KEY, data jsonb NOT NULL, updated timestamptz DEFAULT now())');
+      const r = await db.query('SELECT data FROM hexaume_stats WHERE id = 1');
+      if (r.rows[0]) stats = Object.assign(stats, r.rows[0].data);
+      store = 'base de données'; return;
+    } catch (e) { console.error('base indisponible :', e.message); db = null; }
+  }
+  try { stats = Object.assign(stats, JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'))); } catch (e) {}
+}
+async function saveStats() {
+  const d = day(); for (const k in stats.visitors) if (stats.visitors[k] !== d) delete stats.visitors[k];
+  const json = JSON.stringify(stats);
+  if (db) {
+    try { await db.query('INSERT INTO hexaume_stats (id, data, updated) VALUES (1, $1, now()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated = now()', [json]); return; }
+    catch (e) { console.error('sauvegarde base :', e.message); }
+  }
+  fs.writeFile(STATS_FILE, json, () => {});
+}
 const today = () => (stats.daily[day()] = stats.daily[day()] || { visits: 0, visitors: 0, games: 0, players: 0 });
 function countVisit(req) {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
@@ -24,10 +52,8 @@ function countVisit(req) {
 }
 function online() { let n = 0; for (const r of rooms.values()) n += r.clients.length; return n + lobbyless.size; }
 const lobbyless = new Set(); // connectés au serveur, pas encore dans un salon
-setInterval(() => {
-  const d = day(); for (const k in stats.visitors) if (stats.visitors[k] !== d) delete stats.visitors[k];
-  fs.writeFile(STATS_FILE, JSON.stringify(stats), () => {});
-}, 60000);
+setInterval(saveStats, 30000);
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { const q = setTimeout(() => process.exit(0), 4000); saveStats().finally(() => { clearTimeout(q); process.exit(0); }); });
 function adminPage() {
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
   const live = [...rooms.values()].map(r => `<tr><td>${r.code}</td><td>${r.started ? (r.G && r.G.phase === 'spawn' ? 'placement' : 'en jeu') : 'salon'}</td><td>${r.clients.map(c => esc(c.name)).join(', ')}</td><td>${r.started && r.G ? Math.round(r.G.playT / 60) + ' min' : '–'}</td></tr>`).join('') || '<tr><td colspan="4">Aucune partie en cours</td></tr>';
@@ -37,7 +63,7 @@ function adminPage() {
 <style>body{font:15px system-ui,sans-serif;background:#14181f;color:#e8e4da;margin:0;padding:16px}h1{font:700 22px Georgia,serif;margin:0 0 4px}h2{font:600 15px system-ui;margin:22px 0 8px;color:#f5c542}small{color:#8a93a0}
 .k{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.k div{background:#1f2530;border-radius:10px;padding:12px}.k b{display:block;font-size:26px}.k span{color:#8a93a0;font-size:12.5px}
 table{width:100%;border-collapse:collapse;background:#1f2530;border-radius:10px;overflow:hidden}td,th{padding:8px 10px;text-align:left;border-bottom:1px solid #2c3442;font-size:13.5px}th{color:#8a93a0;font-weight:500}</style></head><body>
-<h1>Hexaume — statistiques</h1><small>Mise à jour toutes les 15 s · compteurs depuis le ${new Date(stats.since).toLocaleDateString('fr-FR')}</small>
+<h1>Hexaume — statistiques</h1><small>Mise à jour toutes les 15 s · compteurs depuis le ${new Date(stats.since).toLocaleDateString('fr-FR')} · sauvegarde : ${store}</small>
 <h2>En ce moment</h2><div class="k"><div><b>${online()}</b><span>joueurs connectés</span></div><div><b>${[...rooms.values()].filter(r => r.started).length}</b><span>parties en cours</span></div><div><b>${stats.peakOnline}</b><span>record de connectés</span></div></div>
 <h2>Aujourd'hui</h2><div class="k"><div><b>${today().visits}</b><span>ouvertures du jeu</span></div><div><b>${today().visitors}</b><span>visiteurs différents</span></div><div><b>${today().games}</b><span>parties en ligne</span></div><div><b>${today().players}</b><span>joueurs en ligne</span></div></div>
 <h2>Au total</h2><div class="k"><div><b>${stats.visits}</b><span>ouvertures du jeu</span></div><div><b>${stats.games}</b><span>parties en ligne</span></div><div><b>${stats.players}</b><span>participations</span></div></div>
@@ -246,4 +272,4 @@ function onMsg(c, m) {
 // parties rapides : départ automatique après 20 s
 setInterval(() => { for (const r of rooms.values()) if (r.pub && !r.started) { if (Date.now() >= r.autoAt) startRoom(r); else lobby(r); } }, 1000);
 
-server.listen(PORT, () => console.log('Hexaume en ligne sur le port ' + PORT));
+loadStats().finally(() => server.listen(PORT, () => console.log('Hexaume en ligne sur le port ' + PORT + ' · statistiques : ' + store)));
