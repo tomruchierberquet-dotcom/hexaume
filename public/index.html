@@ -299,8 +299,8 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--gold);outline-o
 
 
 <div id="pauseOv" class="ov" hidden>
-  <div class="box end"><h2>Pause</h2><p>La partie est figée.</p>
-    <div class="btns"><button class="btn" id="pResume">Reprendre</button><button class="btn ghost" id="pRestart">Nouvelle partie</button><button class="btn ghost" id="pMenu">Menu</button></div>
+  <div class="box end"><h2>Pause</h2><p id="pTxt">La partie est figée.</p>
+    <div class="btns"><button class="btn" id="pResume">Reprendre</button><button class="btn ghost" id="pRestart">Nouvelle partie</button><button class="btn ghost" id="pMenu">Quitter et revenir au menu</button></div>
   </div>
 </div>
 
@@ -3870,7 +3870,20 @@ $('#spGo').addEventListener('click', () => {
   if (MP.on) { mpSend({ t: 'ready' }); $('#spGo').disabled = true; $('#spHint').textContent = 'Prêt ! En attente des autres joueurs…'; }
   else G.spawnLeft = 0;
 });
-function openPause() { if (!G || demo) return; paused = true; $('#pauseOv').hidden = false; }
+function openPause() {
+  if (!G || demo) return;
+  // en ligne la partie continue pendant que le menu est ouvert (les autres joueurs jouent toujours)
+  if (!MP.on) paused = true;
+  $('#pTxt').textContent = MP.on ? 'La partie continue pour les autres joueurs. Si vous quittez, un bot prend votre place.' : 'La partie est figée.';
+  $('#pRestart').hidden = MP.on;
+  $('#pauseOv').hidden = false;
+}
+// Échap : ouvre ou ferme le menu de pause
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !G || demo || !$('#endOv').hidden) return;
+  if (mode) { endMode(); return; }
+  if ($('#pauseOv').hidden) openPause(); else { paused = false; $('#pauseOv').hidden = true; last = performance.now(); }
+});
 $('#pResume').addEventListener('click', () => { paused = false; $('#pauseOv').hidden = true; last = performance.now(); });
 $('#pRestart').addEventListener('click', startGame);
 $('#pMenu').addEventListener('click', startDemo);
