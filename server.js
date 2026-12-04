@@ -85,20 +85,7 @@ function adminOk(req) {
 const server = http.createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200); res.end('ok'); return; }
   const route = req.url.split('?')[0];
-  if (route === '/diag') { // auto-test : le serveur se connecte à lui-même en WebSocket par son adresse publique
-    const t0 = Date.now(), out = { node: process.version, online: online(), rooms: rooms.size };
-    const done = r => { if (out.done) return; out.done = true; Object.assign(out, r, { ms: Date.now() - t0 }); res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(out)); };
-    try {
-      const proto = (req.headers['x-forwarded-proto'] || 'http').split(',')[0] === 'https' ? 'wss' : 'ws';
-      const ws = new WebSocket(proto + '://' + req.headers.host + '/ws');
-      ws.onopen = () => ws.send(JSON.stringify({ t: 'offers' }));
-      ws.onmessage = e => { done({ ws: 'ok', first: String(e.data).slice(0, 120) }); ws.close(); };
-      ws.onerror = e => done({ ws: 'error', err: String(e && (e.message || e.type)) });
-      ws.onclose = e => done({ ws: 'closed', code: e.code, reason: e.reason });
-      setTimeout(() => { done({ ws: 'timeout', state: ws.readyState }); try { ws.close(); } catch (x) {} }, 6000);
-    } catch (e) { done({ ws: 'exception', err: e.message }); }
-    return;
-  }
+  if (route === '/hx-health') { res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' }); res.end('hexaume'); return; } // reconnaissance du vrai serveur de jeu
   if (route === '/admin' || route === '/admin/jeu') {
     if (!process.env.ADMIN_KEY) { res.writeHead(404); res.end('Introuvable'); return; }
     if (!adminOk(req)) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Hexaume admin", charset="UTF-8"' }); res.end('Accès réservé'); return; }
