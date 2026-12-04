@@ -8,6 +8,7 @@ const http = require('http'), fs = require('fs'), path = require('path'), crypto
 const TC = require('./engine.js');
 const PORT = process.env.PORT || 3000;
 const INDEX = path.join(__dirname, 'public', 'index.html');
+const ADMIN_GAME = path.join(__dirname, 'private', 'admin.html');
 const MAX_PLAYERS = 8, TICK = 0.05, SEND_EVERY = 4; // 20 pas/s, état envoyé 5 fois/s
 
 /* ---------- statistiques d'utilisation (page /admin, protégée par ADMIN_KEY) ---------- */
@@ -63,7 +64,7 @@ function adminPage() {
 <style>body{font:15px system-ui,sans-serif;background:#14181f;color:#e8e4da;margin:0;padding:16px}h1{font:700 22px Georgia,serif;margin:0 0 4px}h2{font:600 15px system-ui;margin:22px 0 8px;color:#f5c542}small{color:#8a93a0}
 .k{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.k div{background:#1f2530;border-radius:10px;padding:12px}.k b{display:block;font-size:26px}.k span{color:#8a93a0;font-size:12.5px}
 table{width:100%;border-collapse:collapse;background:#1f2530;border-radius:10px;overflow:hidden}td,th{padding:8px 10px;text-align:left;border-bottom:1px solid #2c3442;font-size:13.5px}th{color:#8a93a0;font-weight:500}</style></head><body>
-<h1>Hexaume — statistiques</h1><small>Mise à jour toutes les 15 s · compteurs depuis le ${new Date(stats.since).toLocaleDateString('fr-FR')} · sauvegarde : ${store}</small>
+<h1>Hexaume — statistiques</h1><p><a href="/admin/jeu" style="display:inline-block;padding:8px 14px;border-radius:999px;background:#f5c542;color:#2a1d05;font-weight:700;text-decoration:none">Jouer en version test (ressources et armée illimitées)</a></p><small>Mise à jour toutes les 15 s · compteurs depuis le ${new Date(stats.since).toLocaleDateString('fr-FR')} · sauvegarde : ${store}</small>
 <h2>En ce moment</h2><div class="k"><div><b>${online()}</b><span>joueurs connectés</span></div><div><b>${[...rooms.values()].filter(r => r.started).length}</b><span>parties en cours</span></div><div><b>${stats.peakOnline}</b><span>record de connectés</span></div></div>
 <h2>Aujourd'hui</h2><div class="k"><div><b>${today().visits}</b><span>ouvertures du jeu</span></div><div><b>${today().visitors}</b><span>visiteurs différents</span></div><div><b>${today().games}</b><span>parties en ligne</span></div><div><b>${today().players}</b><span>joueurs en ligne</span></div></div>
 <h2>Au total</h2><div class="k"><div><b>${stats.visits}</b><span>ouvertures du jeu</span></div><div><b>${stats.games}</b><span>parties en ligne</span></div><div><b>${stats.players}</b><span>participations</span></div></div>
@@ -83,10 +84,15 @@ function adminOk(req) {
 /* ---------- serveur HTTP ---------- */
 const server = http.createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200); res.end('ok'); return; }
-  if (req.url.split('?')[0] === '/admin') {
+  const route = req.url.split('?')[0];
+  if (route === '/admin' || route === '/admin/jeu') {
     if (!process.env.ADMIN_KEY) { res.writeHead(404); res.end('Introuvable'); return; }
     if (!adminOk(req)) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Hexaume admin", charset="UTF-8"' }); res.end('Accès réservé'); return; }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }); res.end(adminPage()); return;
+    const head = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' };
+    if (route === '/admin') { res.writeHead(200, head); res.end(adminPage()); return; }
+    // version test : ressources et armée illimitées, partie solo uniquement (jamais servie sans mot de passe)
+    fs.readFile(ADMIN_GAME, (err, data) => { if (err) { res.writeHead(500); res.end('admin.html manquant'); return; } res.writeHead(200, head); res.end(data); });
+    return;
   }
   if (req.url.split('?')[0] === '/') countVisit(req);
   if (req.url === '/dbg' && process.env.DEBUG) { res.writeHead(200); res.end(JSON.stringify([...rooms.values()].map(r => ({ code: r.code, started: r.started, phase: r.G && r.G.phase, t: r.G && r.G.t, left: r.G && r.G.spawnLeft, ready: r.clients.map(c => c.ready + ':' + c.pid) })))); return; }
