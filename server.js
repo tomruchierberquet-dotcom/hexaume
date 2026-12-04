@@ -146,17 +146,21 @@ const sendTo = (c, m) => frame(c, Buffer.from(JSON.stringify(m)), 1);
 /* ---------- salons ---------- */
 const rooms = new Map();
 function newCode() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; let s; do { s = ''; for (let i = 0; i < 4; i++) s += A[Math.floor(Math.random() * A.length)]; } while (rooms.has(s)); return s; }
-function makeRoom(pub, bots, map) { const r = { code: newCode(), pub, bots, map: map || 'random', seed: Math.floor(Math.random() * 1e9), clients: [], G: null, started: false, timer: null, tick: 0, last: new Map(), wallsSig: '', autoAt: pub ? Date.now() + OFFER_TIME : 0 }; rooms.set(r.code, r); return r; }
+function makeRoom(pub, bots, map, teams) { const r = { code: newCode(), pub, bots, map: map || 'random', teams: teams || 0, seed: Math.floor(Math.random() * 1e9), clients: [], G: null, started: false, timer: null, tick: 0, last: new Map(), wallsSig: '', autoAt: pub ? Date.now() + OFFER_TIME : 0 }; rooms.set(r.code, r); return r; }
 
-/* ---------- parties publiques : toujours 2 cartes proposées (une aléatoire, une personnalisée), renouvelées toutes les 15 s ---------- */
+/* ---------- parties publiques : toujours 3 cartes proposées, renouvelées toutes les 15 s ----------
+   0 : carte aléatoire, chacun pour soi ; 1 : carte personnalisée, chacun pour soi ; 2 : en équipes (2 ou 4), carte aléatoire ou personnalisée */
 const OFFER_TIME = 15000;
-const offers = [null, null];
+const offers = [null, null, null];
+const pick = a => a[Math.floor(Math.random() * a.length)];
 function freshOffer(i) {
   const prev = offers[i] && offers[i].map;
   const keys = TC.MAP_KEYS.filter(k => k !== prev);
-  offers[i] = makeRoom(true, true, i === 0 ? 'random' : keys[Math.floor(Math.random() * keys.length)]);
+  if (i === 0) offers[i] = makeRoom(true, true, 'random');
+  else if (i === 1) offers[i] = makeRoom(true, true, pick(keys));
+  else offers[i] = makeRoom(true, true, Math.random() < 0.4 ? 'random' : pick(keys), Math.random() < 0.5 ? 2 : 4);
 }
-function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, n: r.clients.length, max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)) })); }
+function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, teams: r.teams, n: r.clients.length, max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)) })); }
 function pushOffers() {
   const list = offerList();
   const send = c => sendTo(c, { t: 'offers', list, mine: c.room && c.room.pub && !c.room.started ? c.room.code : null });
@@ -164,7 +168,7 @@ function pushOffers() {
   for (const r of offers) for (const c of r.clients) send(c);
 }
 function offersTick() {
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < offers.length; i++) {
     const r = offers[i];
     if (!r || r.started) { freshOffer(i); continue; }
     if (Date.now() >= r.autoAt) {
@@ -176,13 +180,22 @@ function offersTick() {
 }
 function lobby(r) {
   if (r.pub) return; // les parties publiques s'affichent dans le menu (cartes proposées)
-  r.clients.forEach((c, i) => sendTo(c, { t: 'room', code: r.code, pub: r.pub, bots: r.bots, map: r.map, host: i === 0, players: r.clients.map(x => x.name) }));
+  r.clients.forEach((c, i) => sendTo(c, { t: 'room', code: r.code, pub: r.pub, bots: r.bots, map: r.map, teams: r.teams, host: i === 0, you: i, players: r.clients.map(x => x.name), team: r.clients.map(x => x.team) }));
 }
 function joinRoom(c, r) {
   if (r.started) return sendTo(c, { t: 'err', msg: 'La partie a déjà commencé.' });
   if (r.clients.length >= MAX_PLAYERS) return sendTo(c, { t: 'err', msg: 'Salon complet.' });
-  leave(c); lobbyless.delete(c); c.room = r; r.clients.push(c); lobby(r);
+  leave(c); lobbyless.delete(c); c.room = r; r.clients.push(c); c.team = r.teams ? nextTeam(r, c) : 0; lobby(r);
   if (r.pub) { r.autoAt = Math.max(r.autoAt, Date.now() + 5000); if (r.clients.length >= MAX_PLAYERS) { startRoom(r); offersTick(); } else pushOffers(); }
+}
+// équipe proposée à l'arrivée : la moins remplie
+function nextTeam(r, c) { const T = r.teams || 2, n = new Array(T).fill(0); for (const x of r.clients) if (x !== c && x.team != null && x.team < T) n[x.team]++; let k = 0; for (let j = 1; j < T; j++) if (n[j] < n[k]) k = j; return k; }
+// équipes de tous les joueurs : humains selon leur choix, bots pour compléter les équipes les moins remplies
+function teamOf(r, nHum, nBots) {
+  const T = r.teams, size = new Array(T).fill(0), out = [];
+  r.clients.forEach((c, i) => { const k = c.team != null && c.team < T ? c.team : i % T; out.push(k); size[k]++; });
+  for (let i = 0; i < nBots; i++) { let k = 0; for (let j = 1; j < T; j++) if (size[j] < size[k]) k = j; out.push(k); size[k]++; }
+  return out;
 }
 function leave(c) {
   const r = c.room; if (!r) return;
@@ -200,13 +213,14 @@ function startRoom(r) {
   const names = r.clients.map(c => c.name);
   const nb = r.bots ? Math.max(0, MAX_PLAYERS - names.length) : Math.max(0, 2 - names.length); // au moins 2 camps
   const seed2 = r.seed, map = TC.MAPS[r.map] ? r.map : null;
-  r.G = TC.createGame({ radius: 10, map, bots: nb, diff: 'facile', humans: names, seed: seed2 });
+  const teams = r.teams === 2 || r.teams === 4 ? r.teams : 0, tOf = teams ? teamOf(r, names.length, nb) : null;
+  r.G = TC.createGame({ radius: 10, map, bots: nb, diff: 'facile', humans: names, seed: seed2, teams, teamOf: tOf });
   r.G.spawnLeft = 20;
-  r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.orders = new Map(); sendTo(c, { t: 'start', seed: seed2, radius: 10, map, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
+  r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.orders = new Map(); sendTo(c, { t: 'start', seed: seed2, radius: 10, map, teams, teamOf: tOf ? mapArr(tOf, i) : null, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
   r.last = new Map(); r.wallsSig = '';
   broadcast(r, true);
   r.timer = setInterval(() => tickRoom(r), TICK * 1000);
-  r.rec = { at: Date.now(), humans: names, bots: nb, map: map ? TC.MAPS[map].name : 'Aléatoire', pub: r.pub, dur: null, winner: null };
+  r.rec = { at: Date.now(), humans: names, bots: nb, map: (map ? TC.MAPS[map].name : 'Aléatoire') + (teams ? ` · ${teams} équipes` : ''), pub: r.pub, dur: null, winner: null };
   stats.recent.unshift(r.rec); stats.recent = stats.recent.slice(0, 100);
   stats.games++; stats.players += names.length; today().games++; today().players += names.length;
 }
@@ -278,6 +292,8 @@ function onMsg(c, m) {
   if (m.t === 'join') { const r = rooms.get(String(m.code || '').toUpperCase().trim()); if (!r || r.pub) return sendTo(c, { t: 'err', msg: 'Aucun salon avec ce code.' }); joinRoom(c, r); return; }
   if (m.t === 'offers') { sendTo(c, { t: 'offers', list: offerList(), mine: null }); return; }
   if (m.t === 'pjoin') { const r = offers.find(x => x && x.code === m.code); if (!r || r.started) return sendTo(c, { t: 'err', msg: 'Cette carte vient de partir, choisissez-en une autre.' }); if (c.room === r) return; joinRoom(c, r); return; }
+  if (m.t === 'teams') { const r = c.room; if (r && !r.pub && !r.started && r.clients[0] === c && [0, 2, 4].includes(m.n)) { r.teams = m.n; r.clients.forEach(x => { x.team = null; }); r.clients.forEach(x => { x.team = r.teams ? nextTeam(r, x) : 0; }); lobby(r); } return; }
+  if (m.t === 'myteam') { const r = c.room; if (r && !r.pub && !r.started && r.teams) { c.team = ((c.team || 0) + 1) % r.teams; lobby(r); } return; }
   if (m.t === 'map') { const r = c.room; if (r && !r.pub && !r.started && r.clients[0] === c && (m.map === 'random' || TC.MAPS[m.map])) { r.map = m.map; lobby(r); } return; }
   if (m.t === 'bots') { const r = c.room; if (r && !r.started && r.clients[0] === c) { r.bots = !!m.on; lobby(r); } return; }
   if (m.t === 'startgame') { const r = c.room; if (r && !r.started && r.clients[0] === c) startRoom(r); return; }

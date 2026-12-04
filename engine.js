@@ -65,6 +65,12 @@ const DIFF = {
   difficile: { think: 1.0, aggro: 70,  margin: 1.12, sends: 5, econ: 1,    keep: 0.3 },
 };
 const COLORS = ['#3b82f6', '#ef4444', '#a855f7', '#f97316', '#ec4899', '#06b6d4', '#facc15', '#334155'];
+// mode équipes : chaque équipe a sa famille de couleurs, pour reconnaître ses coéquipiers d'un coup d'œil
+// (une seule teinte par équipe, plus claire ou plus foncée selon le joueur)
+const TEAM_COLORS = { 2: [['#3b82f6', '#1d4ed8', '#7fb2fb', '#1e3a8a'], ['#ef4444', '#b91c1c', '#f98b8b', '#7f1d1d']],
+  4: [['#3b82f6', '#1e3a8a'], ['#ef4444', '#991b1b'], ['#10b981', '#065f46'], ['#facc15', '#a16207']] };
+const TEAM_NAMES = ['Bleus', 'Rouges', 'Verts', 'Jaunes'];
+const TEAM_NAMES2 = ['Bleus', 'Rouges'];
 const BOT_NAMES = ['Valdoria', 'Kessarie', 'Morvane', 'Ostrelie', 'Brisemont', 'Calderra', 'Nordheim', 'Sylvanor', 'Aurelia'];
 
 function rng(seed) {
@@ -380,6 +386,22 @@ function createGame(o) {
     G.players.push(p);
   }
   if (o.allBots) G.players[0].name = names[o.bots] || 'Aurelia';
+  // mode équipes : alliances fixes entre coéquipiers (impossible de les rompre), victoire par équipe
+  if (o.teams === 2 || o.teams === 4) {
+    const T = o.teams, n = G.players.length, per = Math.ceil(n / T);
+    const team = Array.isArray(o.teamOf) && o.teamOf.length === n ? o.teamOf.slice() : null;
+    G.team = team || new Array(n).fill(-1);
+    if (!team) { // humains répartis à tour de rôle, puis les bots complètent les équipes les moins remplies
+      const size = new Array(T).fill(0);
+      for (let i = 0; i < n; i++) { let k = 0; for (let j = 1; j < T; j++) if (size[j] < size[k]) k = j; G.team[i] = k; size[k]++; }
+    }
+    G.teams = T;
+    const used = new Array(T).fill(0);
+    for (const p of G.players) { p.team = G.team[p.id]; const pal = TEAM_COLORS[T][p.team]; p.color = pal[used[p.team]++ % pal.length]; }
+    for (const a of G.players) for (const b of G.players) if (a.id < b.id && a.team === b.team) G.ally.add(akey(a.id, b.id));
+    G.teamNames = T === 2 ? TEAM_NAMES2 : TEAM_NAMES;
+    void per;
+  }
   return G;
 }
 function emit(G, ev) { if (G.events.length < 300) G.events.push(ev); }
@@ -413,10 +435,11 @@ function botSpawn(G, p) {
     for (let i = 0; i < 60; i++) {
       const t = land[Math.floor(G.R() * land.length)];
       if (!validSpawn(G, t, p.id, dist)) continue;
-      let md = 99;
-      for (const o of G.players) if (o.id !== p.id && o.spawn >= 0) md = Math.min(md, hexDist(t, G.tiles[o.spawn]));
+      let md = 99, mate = 99;
+      for (const o of G.players) if (o.id !== p.id && o.spawn >= 0) { const d = hexDist(t, G.tiles[o.spawn]); if (G.teams && o.team === p.team) mate = Math.min(mate, d); else md = Math.min(md, d); }
       const landN = t.nb.filter(j => G.tiles[j].type !== 'eau').length;
-      const sc = Math.min(md, 7) + landN * 0.5 + G.R() * 1.5;
+      // en équipes : loin des adversaires, mais près d'un coéquipier déjà placé
+      const sc = Math.min(md, 7) + landN * 0.5 + G.R() * 1.5 - (G.teams && mate < 99 ? Math.max(0, mate - 4) * 0.9 : 0);
       if (sc > bs) { bs = sc; best = t; }
     }
     if (!best) best = land.find(t => validSpawn(G, t, p.id, dist));
@@ -460,6 +483,7 @@ function botAccepts(G, bot, from) {
   return G.R() < p;
 }
 function proposeAlly(G, from, to) {
+  if (G.teams) return false; // mode équipes : alliances fixées par les équipes
   const A = G.players[from], B = G.players[to];
   if (!A || !B || !A.alive || !B.alive || from === to || allied(G, from, to)) return false;
   if (G.props.some(p => p.from === from && p.to === to)) return false;
@@ -480,7 +504,7 @@ function answerAlly(G, from, to, yes) {
   return true;
 }
 function breakAlly(G, a, b) {
-  if (!allied(G, a, b)) return false;
+  if (!allied(G, a, b) || G.teams) return false;
   G.ally.delete(akey(a, b));
   G.traitor[a] = G.t + CFG.TRAITOR_TIME;
   const B = G.players[b];
@@ -1165,7 +1189,18 @@ function checkEnd(G) {
   for (const t of G.tiles) if (t.owner >= 0) counts[t.owner]++;
   for (const p of G.players) { p.tiles = counts[p.id]; if (p.tiles > p.st.tilesMax) p.st.tilesMax = p.tiles; }
   const alive = G.players.filter(p => p.alive);
-  if (G.winner < 0) {
+  if (G.winner < 0 && G.teams) {
+    // équipes : la dernière équipe debout, ou celle qui tient ensemble la part de carte requise
+    const share = new Array(G.teams).fill(0), up = new Set();
+    for (const p of alive) { share[p.team] += p.tiles; up.add(p.team); }
+    let win = -1; for (let k = 0; k < G.teams; k++) if (share[k] >= CFG.WIN_SHARE * G.land) win = k;
+    if (up.size === 1) win = [...up][0];
+    if (win >= 0) {
+      G.winTeam = win;
+      G.winner = alive.filter(p => p.team === win).sort((a, b) => b.tiles - a.tiles)[0].id;
+      emit(G, { type: 'winner', id: G.winner, team: win });
+    }
+  } else if (G.winner < 0) {
     const lead = alive.find(p => p.tiles >= CFG.WIN_SHARE * G.land);
     if (alive.length === 1 || lead) {
       G.winner = (lead || alive[0]).id;
@@ -1176,7 +1211,7 @@ function checkEnd(G) {
   G.ended = G.ended || {};
   for (const p of G.players) {
     if (p.bot || G.ended[p.id]) continue;
-    const res = !p.alive ? 'defeat' : G.winner === p.id ? 'victory' : null;
+    const res = G.teams && G.winTeam != null ? (G.winTeam === p.team ? 'victory' : 'defeat') : !p.alive ? 'defeat' : G.winner === p.id ? 'victory' : null;
     if (!res) continue;
     G.ended[p.id] = res; emit(G, { type: 'end', result: res, to: p.id });
     if (p.id === 0) { G.over = true; G.result = res; G.endT = G.playT; }
@@ -1423,6 +1458,7 @@ function botEconomy(G, p, ctx) {
 }
 function armyOf(G, id) { let a = 0; for (const t of G.tiles) if (t.owner === id) a += power(t); for (const r of G.regs) if (r.owner === id && !r.done) a += regPow(r); return a; }
 function botDiplomacy(G, p) {
+  if (G.teams) return; // alliances fixes en mode équipes
   // trahison opportuniste : plus le bot écrase son allié (terres + armée), plus il a de chances de rompre
   let tempted = false;
   for (const o of G.players) {
