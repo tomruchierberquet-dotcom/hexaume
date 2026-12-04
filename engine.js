@@ -551,12 +551,25 @@ function canCast(G, pid, sp, tid) {
   if (!p || !p.alive || G.phase !== 'play' || !S || !t || t.type === 'eau') return false;
   if (!(p.potions[sp] > 0)) return false;
   if (sp === 'shield') return t.owner === pid && t.bub == null; // la bulle se pose sur une de ses tuiles
-  if (t.owner === pid) return false; // les autres sorts jamais sur ses propres tuiles
   if ((sp === 'plasma' || sp === 'atomic') && G.t < (p.hcd || 0)) return false; // recharge commune de 5 s
-  const foe = t.owner >= 0 && t.owner !== pid && !allied(G, pid, t.owner);
-  if (sp === 'bolt' && (!foe || power(t) <= 0)) return false;
+  const foe = t.owner >= 0 && t.owner !== pid && !allied(G, pid, t.owner), mine = t.owner === pid || (t.owner >= 0 && allied(G, pid, t.owner));
+  // sur ses terres (ou celles d'un allié) : seuls la terre brûlée et la foudre servent, et elles ne touchent que les ennemis
+  if (mine && sp !== 'burn' && sp !== 'bolt') return false;
+  if (sp === 'bolt' && mine && !foesOnTile(G, pid, t)) return false;
+  if (sp === 'bolt' && !mine && (!foe || power(t) <= 0)) return false;
   if (sp === 'plasma' && (!foe || !t.b || t.b.t === 'hq')) return false;
   return true; // pas de distance maximale
+}
+// ennemis présents sur une de ses tuiles : assaillants d'un siège ou troupes en marche qui la traversent
+function foesOnTile(G, pid, t) {
+  const isFoe = id => id >= 0 && id !== pid && !allied(G, pid, id);
+  return (t.siege && isFoe(t.siege.by) && t.siege.n + t.siege.g > 0) || G.regs.some(r => !r.done && isFoe(r.owner) && regTile(G, r) === t);
+}
+// la foudre coupe une armée en deux (soldats, lanciers, golems et magiciens)
+function halveArmy(o) {
+  const l = o.l || 0, plain = o.n - l, kp = Math.ceil(plain / 2), kl = Math.ceil(l / 2), kg = Math.floor(o.g / 2), m = o.m || 0;
+  o.n -= kp + kl; o.l = l - kl; o.g -= kg; o.m = Math.min(o.g, m - Math.floor(m / 2)); o.hurt = 0;
+  return kp + kl + kg * GP;
 }
 function cast(G, pid, sp, tid) {
   if (!canCast(G, pid, sp, tid)) return false;
@@ -565,6 +578,15 @@ function cast(G, pid, sp, tid) {
   const victim = t.owner;
   if (sp === 'plasma' || sp === 'atomic') p.hcd = G.t + HEAVY_CD;
   if (sp === 'shield') { t.bub = pid; emit(G, { type: 'spell', sp, tile: tid, by: pid }); return true; }
+  if (sp === 'bolt' && t.owner >= 0 && (t.owner === pid || allied(G, pid, t.owner))) { // foudre sur ses terres : seuls les ennemis présents sont touchés
+    const isFoe = id => id >= 0 && id !== pid && !allied(G, pid, id), hit = new Set(); let k = 0;
+    if (t.siege && isFoe(t.siege.by)) { k += halveArmy(t.siege); t.siege.ap = regPow(t.siege); hit.add(t.siege.by); }
+    for (const r of G.regs) if (!r.done && isFoe(r.owner) && regTile(G, r) === t) { k += halveArmy(r); if (r.n + r.g <= 0) r.done = true; hit.add(r.owner); }
+    G.regs = G.regs.filter(r => !r.done);
+    emit(G, { type: 'spell', sp, tile: tid, by: pid, k });
+    for (const id of hit) noteTo(G, id, `La foudre de ${p.name} frappe vos troupes !`, 'bad', tid);
+    return true;
+  }
   if (sp === 'bolt' && t.bub != null) { // la bulle encaisse la foudre sans se briser
     emit(G, { type: 'spell', sp, tile: tid, by: pid, k: 0, blocked: true });
     noteTo(G, pid, 'La bulle de protection a arrêté votre foudre', 'warn', tid); noteTo(G, victim, `Votre bulle a arrêté la foudre de ${p.name}`, 'good', tid);
