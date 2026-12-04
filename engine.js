@@ -10,7 +10,7 @@ const CFG = {
   GOLEM_POW: 25, GOLEM_ATK: 6, GOLEM_POP: 5, GOLEM_STONE: 10, GOLEM_LVL: 10, // golem : 25 points de vie (défense) mais frappe comme 6
   GOLD_KILL: 0.15, // pièces d'or par soldat ennemi tué (au combat ou par une tour)
   MAGE_LVL: 8, MAGE_POW: 12, MAGE_ATK: 60, MAGE_GOLD: 30, MAGE_WHEAT: 50, // magicien : 12 points de vie mais frappe comme 60 ; acheté un à un à l'usine à sorts, compté parmi les golems (5 places)
-  LANCER_LVL: 5, LANCER_POW: 2, LANCER_STONE: 1, // lanciers : 1 place comme un soldat, mais combattent comme 2
+  LANCER_LVL: 99, LANCER_POW: 2, LANCER_STONE: 1, // lanciers : plus produits (anciennes parties seulement)
 };
 const HEX = 40, SQ3 = Math.sqrt(3);
 const DIRS = [[1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1], [1, -1]];
@@ -43,15 +43,15 @@ const FX = {
   mill: L => 1 + 0.75 * (L - 1),
   quarry: L => 1 + 0.75 * (L - 1), // même production qu'un moulin de même niveau
   port: L => 1 + 0.25 * (L - 1),
-  barracks: L => 1 + 0.7 * (L - 1),
+  barracks: L => 1 + 0.8 * (L - 1), // niv. 9 : 7,4 soldats par cycle
   bastionDef: L => 1.35 + 0.045 * (L - 1), // niv. 10 : ×1,75
   bastionZone: L => L >= 7 ? 2 : 1,
   bastionGuard: L => 6 + 1.5 * (L - 1), // garnison fixe : 6 → 19
   wallDef: L => 1.15 + 0.02 * (L - 1) + (L >= 5 ? 0.07 : 0) + (L >= 10 ? 0.1 : 0), // paliers aux niveaux 5 et 10
   // tour : archers (1-4), canon (5-9), mage (10) ; tire sur les ennemis en marche ou à l'assaut dans sa portée
-  // caserne : soldats (niv. 1-4), puis uniquement des lanciers (5-9), puis uniquement des golems (10)
-  barracksKind: L => L >= CFG.GOLEM_LVL ? 'golem' : L >= CFG.LANCER_LVL ? 'lancer' : 'soldat',
-  lancers: L => L >= CFG.LANCER_LVL && L < CFG.GOLEM_LVL ? 2 + 0.35 * (L - CFG.LANCER_LVL) : 0,
+  // caserne : des soldats du niveau 1 au niveau 9, plus nombreux à chaque niveau ; uniquement des golems au niveau 10
+  barracksKind: L => L >= CFG.GOLEM_LVL ? 'golem' : 'soldat',
+  lancers: L => 0,
   towerKind: L => L >= 10 ? 'mage' : L >= 5 ? 'canon' : 'archer',
   towerRange: L => L >= 10 ? 3 : 2,
   towerReload: L => L >= 10 ? 2.5 : L >= 5 ? 3.5 : 2,
@@ -361,8 +361,9 @@ function genMap(radius, seed, mapKey) {
 }
 
 /* ---------- Partie ---------- */
+const CIVS = ['chevaliers', 'orcs'];
 function mkPlayer(id, name, color, bot) {
-  return { id, name, color, bot, alive: true, spawn: -1, hq: -1, w: CFG.START_W, s: CFG.START_S, gold: 0, cd: {}, potions: { burn: 0, bolt: 0, shield: 0, plasma: 0, atomic: 0 }, hcd: 0, spawnAt: 0, tiles: 0,
+  return { id, name, color, bot, civ: 'chevaliers', alive: true, spawn: -1, hq: -1, w: CFG.START_W, s: CFG.START_S, gold: 0, cd: {}, potions: { burn: 0, bolt: 0, shield: 0, plasma: 0, atomic: 0 }, hcd: 0, spawnAt: 0, tiles: 0,
     ai: { next: 0.4 + id * 0.23, ally: 20 + id * 7 }, elimBy: -1, st: { tilesMax: 0, troopsMade: 0, won: 0, lost: 0, kills: 0, built: 0, ups: 0 } };
 }
 function shuffle(a, R) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(R() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
@@ -386,6 +387,7 @@ function createGame(o) {
     G.players.push(p);
   }
   if (o.allBots) G.players[0].name = names[o.bots] || 'Aurelia';
+  for (const p of G.players) if (p.bot) p.civ = G.R() < 0.5 ? 'orcs' : 'chevaliers'; // les bots tirent leur civilisation au sort
   // mode équipes : alliances fixes entre coéquipiers (impossible de les rompre), victoire par équipe
   if (o.teams === 2 || o.teams === 4) {
     const T = o.teams, n = G.players.length, per = Math.ceil(n / T);
@@ -420,6 +422,12 @@ function validSpawn(G, t, pid, dist) {
     if (hexDist(t, G.tiles[p.spawn]) < md) return false;
   }
   return true;
+}
+// civilisation : se choisit pendant la phase de placement (chevaliers par défaut) ; mêmes règles, autre apparence
+function setCiv(G, pid, civ) {
+  const p = G.players[pid];
+  if (!p || G.phase !== 'spawn' || !CIVS.includes(civ)) return false;
+  p.civ = civ; return true;
 }
 function chooseSpawn(G, tid, pid) {
   pid = pid || 0;
@@ -607,7 +615,15 @@ const LP = CFG.LANCER_POW;
 const MP = CFG.MAGE_POW;
 // points de vie et force de frappe d'un groupe (t.golems inclut les magiciens, t.troops inclut les lanciers)
 const hpOf = (n, l, g, m) => (n - l) + LP * l + GP * (g - m) + MP * m;
-const atkOf = (n, l, g, m) => (n - l) + LP * l + CFG.GOLEM_ATK * (g - m) + CFG.MAGE_ATK * m;
+// bonus d'attaque selon la taille de l'armée : les soldats se regroupent en unités évoluées (du plus gros au plus petit)
+// 200 → dragon et son chevalier ×1,6 ; 100 → paladin ×1,45 ; 50 → cavalier en armure ×1,3 ; 10 → cavalier ×1,2 ; 3 → chevalier ×1,1 ; 1 → soldat
+const ARMY_TIERS = [[200, 1.6, 'D'], [100, 1.45, 'P'], [50, 1.3, 'a'], [10, 1.2, 'c'], [3, 1.1, 'k'], [1, 1, 's']];
+function armyAtk(n) {
+  let a = 0, r = Math.max(0, Math.floor(n + 1e-9));
+  for (const [sz, k] of ARMY_TIERS) { const q = Math.floor(r / sz); a += q * sz * k; r -= q * sz; }
+  return a + Math.max(0, n - Math.floor(n + 1e-9));
+}
+const atkOf = (n, l, g, m) => armyAtk(n - l) + LP * l + CFG.GOLEM_ATK * (g - m) + CFG.MAGE_ATK * m;
 const power = t => hpOf(t.troops, t.lancers || 0, t.golems, t.mages || 0) - (t.hurt || 0);
 const regPow = r => hpOf(r.n, r.l || 0, r.g, r.m || 0) - (r.hurt || 0);
 const TK = { n: 'troops', l: 'lancers', g: 'golems', m: 'mages' }, RK = { n: 'n', l: 'l', g: 'g', m: 'm' };
@@ -1611,7 +1627,7 @@ function botConsolidate(G, p, ctx) {
   }
 }
 
-return { MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
+return { CIVS, setCiv, ARMY_TIERS, armyAtk, MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
   reach, send, defense, zoneBastion, econ, build, canBuild, canPlace, upgrade, canUpgrade, upgradable, upCost, afford, botThink,
   terrainName, BIOME, seaLinked, allied, isTraitor, proposeAlly, answerAlly, breakAlly, setRally, activeOrders, activeAttacks, canOrder, newOrder, isCoast };
 })();

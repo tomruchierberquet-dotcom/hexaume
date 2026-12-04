@@ -247,7 +247,7 @@ function snapshot(r, full) {
     const sig = JSON.stringify(row);
     if (full || r.last.get(t.id) !== sig) { S.tiles.push(row); r.last.set(t.id, sig); }
   }
-  S.players = G.players.map(p => ({ id: p.id, name: p.name, color: p.color, bot: p.bot, alive: p.alive, spawn: p.spawn, hq: p.hq, w: p.w, s: p.s, gold: p.gold, potions: p.potions, hcd: p.hcd || 0, tiles: p.tiles, elimBy: p.elimBy }));
+  S.players = G.players.map(p => ({ id: p.id, name: p.name, color: p.color, civ: p.civ, bot: p.bot, alive: p.alive, spawn: p.spawn, hq: p.hq, w: p.w, s: p.s, gold: p.gold, potions: p.potions, hcd: p.hcd || 0, tiles: p.tiles, elimBy: p.elimBy }));
   S.regs = G.regs.map(regData);
   S.ally = [...G.ally]; S.traitor = G.traitor; S.props = G.props; S.burns = G.burns; S.strikes = G.strikes || [];
   const wsig = JSON.stringify([[...(G.walls || [])], G.wallPaths, [...(G.gates || [])]]);
@@ -318,6 +318,7 @@ function onMsg(c, m) {
       case 'proposeAlly': TC.proposeAlly(G, pid, mp(a[0])); break;
       case 'breakAlly': TC.breakAlly(G, pid, mp(a[0])); break;
       case 'answerAlly': TC.answerAlly(G, mp(a[0]), pid, !!a[1]); break;
+      case 'setCiv': TC.setCiv(G, pid, a[0]); break;
       case 'chooseSpawn': { const ok = TC.chooseSpawn(G, a[0], pid); if (process.env.DEBUG) console.log('spawn', pid, a[0], ok, G.phase, G.tiles[a[0]] && G.tiles[a[0]].type); break; }
     }
   } catch (e) { console.error('commande', m.f, e.message); }
