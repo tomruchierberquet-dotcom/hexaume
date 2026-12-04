@@ -4,7 +4,7 @@ const TC = (() => {
 const CFG = {
   CYCLE: 10, START_TROOPS: 10, START_W: 5, START_S: 5, SPAWN_TIME: 15,
   MIN_CAPTURE: 5, CAPTURE_COST: 5, HEX_TIME: 3.0, NEUTRAL_CAPTURE: 2.5,
-  BATTLE_BASE: 1.0, BATTLE_K: 0.07, BATTLE_RUSH: 15, MIN_BATTLE: 2.5, MIN_BATTLE_PROT: 7, DEMOLISH: 8, MAX_ORDERS: 5, MAX_ATTACKS: 2, TRAITOR_TIME: 90, TRAITOR_MALUS: 0.7,
+  BATTLE_BASE: 1.0, BATTLE_K: 0.07, BATTLE_RUSH: 15, MIN_BATTLE: 2.5, MIN_BATTLE_PROT: 7, DEMOLISH: 8, MAX_ORDERS: 5, MAX_ATTACKS: 3, TRAITOR_TIME: 90, TRAITOR_MALUS: 0.7,
   MAX_LVL: 10, WIN_SHARE: 0.6, CRUSH_MAX: 5,
   SPAWN_DIST: 2, CAP_BASE: 10, CAP_WHEAT: 10, MIN_GARRISON: 0, // capacité d'armée = 10 + 10 par blé produit /10 s
   GOLEM_POW: 25, GOLEM_ATK: 6, GOLEM_POP: 5, GOLEM_STONE: 10, GOLEM_LVL: 10, // golem : 25 points de vie (défense) mais frappe comme 6
@@ -90,6 +90,38 @@ function landConnected(tiles) {
   }
   return n === total;
 }
+function bridgeIslands(tiles) {
+  for (let pass = 0; pass < 8; pass++) {
+    const comp = new Int32Array(tiles.length).fill(-1), sizes = []; let ci = 0;
+    for (const t of tiles) {
+      if (t.type === 'eau' || comp[t.id] >= 0) continue;
+      const st = [t.id]; comp[t.id] = ci; let size = 0;
+      while (st.length) { const id = st.pop(); size++; for (const j of tiles[id].nb) if (tiles[j].type !== 'eau' && comp[j] < 0) { comp[j] = ci; st.push(j); } }
+      sizes.push(size); ci++;
+    }
+    if (ci < 2) return;
+    const main = sizes.indexOf(Math.max(...sizes));
+    let linked = false;
+    for (let c = 0; c < ci; c++) {
+      if (c === main || sizes[c] < 5) continue;
+      // parcours en largeur à travers l'eau, au plus 3 cases, jusqu'à une autre terre
+      const prev = new Map(), q = []; for (const t of tiles) if (comp[t.id] === c) { prev.set(t.id, -1); q.push([t.id, 0]); }
+      let hit = -1;
+      for (let i = 0; i < q.length && hit < 0; i++) {
+        const [id, d] = q[i];
+        for (const j of tiles[id].nb) {
+          if (prev.has(j)) continue;
+          if (tiles[j].type !== 'eau') { if (comp[j] !== c) { prev.set(j, id); hit = j; break; } continue; }
+          if (d < 3) { prev.set(j, id); q.push([j, d + 1]); }
+        }
+      }
+      if (hit < 0) continue;
+      for (let k = prev.get(hit); k >= 0 && tiles[k].type === 'eau'; k = prev.get(k)) tiles[k].type = 'plaine';
+      linked = true; break;
+    }
+    if (!linked) return;
+  }
+}
 function tryWater(tiles, t) {
   if (t.type === 'eau') return false;
   const prev = t.type; t.type = 'eau';
@@ -97,13 +129,103 @@ function tryWater(tiles, t) {
   t.type = prev; return false;
 }
 
-function genMap(radius, seed) {
-  const R = rng(seed);
-  const tiles = [], idx = new Map();
-  for (let q = -radius; q <= radius; q++) {
+// ---------- cartes personnalisées : contours en (longitude, latitude), simplifiés ----------
+// land : polygones de terre ; water : lacs ou mers intérieures retirés ; rivers : fleuves tracés en eau (des ponts restent pour garder la terre d'un seul tenant)
+// size : nombre de tuiles de terre visé ; biome(lon, lat) : neige / désert / prairie
+const MAPS = {
+  france: {
+    name: 'France', size: 240, lakes: 2,
+    land: [[[1.6,50.95],[2.5,51.1],[3.2,50.75],[4.2,50.05],[4.9,49.8],[5.8,49.5],[6.4,49.45],[7.6,49.05],[8.2,48.97],[7.6,47.6],[7.0,47.45],[6.1,46.25],[7.0,45.9],[6.6,45.1],[7.0,44.2],[7.5,43.8],[6.6,43.1],[5.4,43.2],[4.6,43.4],[3.2,43.0],[3.1,42.45],[1.7,42.5],[0.6,42.7],[-1.0,43.0],[-1.8,43.4],[-1.4,44.4],[-1.2,45.6],[-2.0,46.8],[-2.5,47.3],[-4.4,47.85],[-4.8,48.4],[-4.0,48.72],[-3.0,48.82],[-2.0,48.62],[-1.5,48.7],[-1.9,49.7],[-1.25,49.65],[-1.1,49.4],[0.1,49.45],[0.6,49.88],[1.5,50.2]],
+           [[9.45,43.0],[9.55,42.1],[9.2,41.4],[8.6,41.85],[8.65,42.6],[9.0,42.95]]],
+    biome: (x, y) => (y < 43.1 && x < 3.2) || (x > 5.9 && y < 46.3 && y > 44.0) ? 'neige' : 'prairie',
+  },
+  europe: {
+    name: 'Europe', size: 380, lakes: 0,
+    land: [
+      [[-5.6,36.0],[-6.3,36.6],[-7.4,37.2],[-8.9,37.0],[-8.8,38.5],[-9.45,39.4],[-8.7,41.0],[-8.9,42.1],[-9.3,43.0],[-8.0,43.7],[-5.8,43.6],[-3.8,43.4],[-1.8,43.4],[-1.2,45.6],[-2.0,46.8],[-4.8,48.4],[-3.0,48.8],[-1.6,49.7],[0.1,49.4],[1.6,50.9],[3.2,51.3],[4.2,51.9],[4.7,52.9],[6.9,53.4],[8.6,53.9],[8.6,55.0],[8.1,55.6],[8.2,56.8],[10.6,57.7],[10.5,56.5],[12.6,55.7],[12.0,54.9],[11.0,54.0],[13.5,54.5],[14.3,53.9],[16.0,54.3],[18.6,54.8],[19.6,54.5],[21.0,55.3],[21.1,57.0],[22.5,57.7],[24.1,57.0],[24.4,58.3],[23.5,58.9],[24.8,59.5],[28.0,59.5],[30.0,59.9],[31.0,59.9],[31.0,52.0],[30.5,50.5],[30.7,46.5],[29.7,45.2],[28.7,44.2],[28.0,43.2],[27.9,42.0],[29.0,41.2],[28.0,41.0],[26.6,40.6],[26.0,40.8],[24.0,40.9],[22.9,40.6],[22.6,39.5],[23.0,38.7],[23.7,37.9],[23.1,37.5],[23.2,36.5],[22.4,36.4],[21.7,36.8],[21.3,37.6],[21.1,38.3],[20.7,39.0],[20.0,39.7],[19.4,40.4],[19.4,41.8],[18.5,42.4],[17.0,43.3],[15.2,44.2],[14.3,45.0],[13.6,45.7],[12.3,45.3],[12.3,44.2],[13.6,43.5],[14.2,42.5],[15.1,41.9],[16.2,41.8],[16.9,41.1],[18.0,40.6],[18.5,40.1],[18.3,39.8],[17.2,40.45],[16.6,40.1],[17.1,39.1],[16.6,38.4],[16.1,37.95],[15.65,37.95],[15.85,38.6],[16.15,38.7],[15.9,39.3],[15.75,39.9],[15.6,40.05],[14.75,40.65],[14.3,40.8],[13.8,41.2],[12.6,41.45],[12.2,41.8],[11.6,42.3],[11.1,42.5],[10.5,43.0],[10.3,43.6],[10.1,44.0],[9.5,44.1],[8.9,44.4],[8.2,43.9],[7.5,43.8],[6.6,43.1],[5.4,43.2],[4.6,43.4],[3.2,43.0],[3.1,42.4],[3.2,41.9],[2.2,41.4],[0.9,41.0],[-0.3,39.5],[0.2,38.7],[-0.5,38.3],[-1.0,37.6],[-2.1,36.7],[-4.4,36.7],[-5.3,36.1]],
+      [[7.0,58.0],[5.6,58.9],[5.0,60.4],[5.2,62.0],[8.0,63.4],[10.4,64.4],[12.4,66.0],[14.4,67.3],[16.0,68.5],[18.9,69.6],[23.7,70.6],[25.8,71.1],[28.5,70.9],[31.0,69.8],[30.5,67.0],[30.5,64.0],[31.0,62.0],[31.0,60.1],[28.0,60.5],[24.9,60.2],[22.2,60.4],[21.4,61.0],[21.4,62.3],[22.5,63.3],[25.4,65.0],[24.2,65.8],[22.2,65.6],[21.0,64.4],[19.0,63.5],[17.3,61.7],[17.5,60.6],[18.8,60.0],[18.0,59.3],[16.6,57.8],[16.5,56.6],[16.0,56.2],[14.2,55.4],[12.9,55.6],[12.5,56.5],[11.9,57.7],[11.2,58.9],[10.6,59.9],[10.0,59.0],[8.5,58.3]],
+      [[-5.7,50.1],[-3.0,50.6],[-1.0,50.7],[1.4,51.2],[1.7,52.6],[0.3,53.3],[-0.1,54.1],[-1.4,55.0],[-2.0,55.9],[-2.8,56.3],[-1.8,57.5],[-3.3,58.6],[-5.0,58.6],[-5.6,57.5],[-5.6,56.3],[-4.9,55.0],[-3.4,54.9],[-3.0,53.8],[-4.6,53.3],[-4.2,52.4],[-5.2,51.8],[-4.2,51.6],[-3.0,51.5],[-4.5,51.0]],
+      [[-6.0,52.2],[-6.1,53.4],[-5.9,54.6],[-6.2,55.2],[-7.3,55.4],[-8.5,54.9],[-10.0,54.2],[-9.9,53.4],[-9.4,52.6],[-10.4,51.9],[-9.5,51.5],[-8.0,51.8],[-6.4,52.2]],
+      [[15.6,38.3],[15.2,37.5],[15.1,36.7],[14.3,36.9],[12.4,37.8],[12.6,38.1],[13.4,38.2],[14.5,38.05]],
+      [[9.6,41.2],[9.8,40.0],[9.6,39.1],[8.6,38.9],[8.4,39.9],[8.2,40.9]],
+      [[9.45,43.0],[9.55,42.1],[9.2,41.4],[8.6,41.85],[8.65,42.6],[9.0,42.95]],
+    ],
+    biome: (x, y) => y > 61 ? 'neige' : y < 38.6 && x < 0 ? 'desert' : (x > 6 && x < 13.5 && y > 45.7 && y < 47.5) ? 'neige' : 'prairie',
+  },
+  paris: {
+    name: 'Paris', size: 230, lakes: 0,
+    land: [[[2.2245,48.865],[2.231,48.878],[2.283,48.879],[2.296,48.889],[2.313,48.896],[2.345,48.9],[2.37,48.901],[2.388,48.899],[2.399,48.888],[2.407,48.877],[2.411,48.864],[2.413,48.847],[2.43,48.845],[2.45,48.846],[2.47,48.838],[2.468,48.827],[2.455,48.819],[2.435,48.82],[2.42,48.825],[2.405,48.823],[2.395,48.821],[2.369,48.821],[2.359,48.819],[2.342,48.816],[2.326,48.822],[2.306,48.827],[2.29,48.832],[2.275,48.834],[2.264,48.838],[2.255,48.842],[2.245,48.842],[2.23,48.847],[2.225,48.855]]],
+    rivers: [[[2.415,48.822],[2.39,48.83],[2.37,48.843],[2.355,48.852],[2.342,48.857],[2.32,48.863],[2.3,48.862],[2.288,48.856],[2.278,48.848],[2.262,48.839]]],
+    biome: () => 'prairie',
+  },
+  italie: {
+    name: 'Italie', size: 240, lakes: 1,
+    land: [
+      [[7.0,45.9],[7.9,45.95],[8.4,46.45],[9.3,46.5],[10.1,46.6],[10.5,46.9],[11.2,47.0],[12.1,47.1],[12.7,46.7],[13.7,46.5],[13.6,45.8],[13.0,45.65],[12.3,45.3],[12.4,44.8],[12.3,44.2],[13.6,43.5],[14.2,42.5],[15.1,41.9],[16.2,41.8],[15.9,41.5],[16.9,41.1],[18.0,40.6],[18.5,40.1],[18.35,39.8],[18.0,40.05],[17.2,40.45],[16.6,40.1],[16.6,39.6],[17.1,39.1],[16.6,38.4],[16.1,37.95],[15.65,37.95],[15.85,38.6],[16.15,38.7],[15.9,39.3],[15.75,39.9],[15.6,40.05],[14.75,40.65],[14.3,40.8],[13.8,41.2],[12.6,41.45],[12.2,41.8],[11.6,42.3],[11.1,42.5],[10.5,43.0],[10.3,43.6],[10.1,44.0],[9.5,44.1],[8.9,44.4],[8.2,43.9],[7.5,43.8],[7.0,44.2],[6.6,45.1]],
+      [[15.6,38.3],[15.2,37.5],[15.1,36.7],[14.3,36.9],[12.4,37.8],[12.6,38.1],[13.4,38.2],[14.5,38.05]],
+      [[9.6,41.2],[9.8,40.0],[9.6,39.1],[8.6,38.9],[8.4,39.9],[8.2,40.9]],
+    ],
+    biome: (x, y) => y > 45.8 ? 'neige' : 'prairie',
+  },
+  afrique: {
+    name: 'Afrique', size: 260, lakes: 1,
+    land: [
+      [[-5.9,35.8],[-2.0,35.1],[1.0,36.5],[3.0,36.8],[8.6,36.9],[10.2,37.3],[11.1,36.9],[10.2,35.0],[11.1,33.3],[13.2,32.9],[15.1,32.4],[18.0,30.8],[19.0,30.3],[20.1,32.1],[23.0,32.6],[25.0,31.6],[29.9,31.2],[32.3,31.3],[32.6,30.0],[33.5,27.5],[35.0,24.0],[37.2,21.0],[37.4,18.8],[38.8,16.0],[39.5,15.5],[41.7,13.5],[43.3,11.9],[44.0,10.4],[51.3,11.8],[50.8,10.0],[48.9,5.0],[45.3,2.0],[42.6,-0.5],[39.7,-4.0],[38.8,-6.8],[40.0,-10.5],[40.6,-14.5],[39.0,-17.0],[34.8,-19.8],[35.5,-22.5],[35.5,-24.0],[32.9,-26.0],[32.6,-28.8],[31.0,-29.9],[28.0,-32.6],[25.6,-33.9],[20.0,-34.8],[18.4,-34.3],[18.4,-33.9],[17.0,-29.5],[15.0,-27.0],[14.5,-22.9],[11.8,-18.0],[12.0,-15.0],[13.2,-12.0],[13.2,-8.8],[12.2,-6.0],[11.8,-4.8],[9.3,-1.0],[9.0,0.0],[9.6,2.0],[9.4,3.8],[8.5,4.6],[6.0,4.3],[4.0,6.4],[1.0,5.9],[-2.0,4.8],[-4.0,5.2],[-7.5,4.4],[-10.0,6.0],[-11.5,6.9],[-13.3,8.5],[-15.0,10.8],[-16.7,12.5],[-17.5,14.7],[-16.5,16.0],[-16.0,18.1],[-17.0,21.0],[-16.0,23.7],[-14.5,26.1],[-13.0,27.7],[-9.8,29.5],[-9.6,30.4],[-9.8,31.5],[-8.6,33.2],[-6.8,34.0]],
+      [[49.3,-12.0],[50.5,-15.5],[49.5,-17.5],[47.0,-25.0],[45.0,-25.5],[43.7,-23.4],[44.0,-20.0],[44.5,-16.2],[47.0,-15.5],[48.0,-13.5]],
+    ],
+    biome: (x, y) => (y > 15 && y < 33) || (y > -27 && y < -18 && x < 24) ? 'desert' : 'prairie',
+  },
+  usa: {
+    name: 'États-Unis', size: 260, lakes: 0,
+    land: [[[-124.7,48.4],[-123.0,49.0],[-95.2,49.0],[-89.6,48.0],[-84.5,46.5],[-82.5,45.3],[-82.4,43.0],[-83.1,42.0],[-82.5,41.7],[-79.0,42.9],[-79.0,43.3],[-76.2,43.5],[-75.0,44.8],[-71.5,45.0],[-70.0,46.7],[-69.2,47.4],[-67.8,47.1],[-67.0,45.0],[-68.5,44.3],[-70.2,43.6],[-70.8,42.6],[-70.0,41.7],[-71.5,41.4],[-73.9,40.6],[-74.0,39.6],[-74.9,38.9],[-75.6,37.0],[-76.0,36.9],[-75.5,35.2],[-77.0,34.6],[-78.0,33.9],[-79.9,32.8],[-81.4,30.3],[-80.6,28.4],[-80.0,26.7],[-80.4,25.2],[-81.1,25.1],[-81.8,26.1],[-82.8,27.9],[-83.8,29.9],[-85.0,29.6],[-87.0,30.4],[-88.5,30.4],[-89.6,30.2],[-89.4,29.0],[-90.8,29.1],[-93.8,29.7],[-94.8,29.3],[-97.2,27.6],[-97.2,25.9],[-99.5,27.5],[-101.4,29.8],[-103.0,29.0],[-104.7,30.5],[-106.5,31.8],[-108.2,31.3],[-111.0,31.3],[-114.8,32.5],[-117.1,32.5],[-118.5,34.0],[-120.6,34.5],[-121.9,36.6],[-122.5,37.8],[-123.8,39.8],[-124.4,40.4],[-124.2,42.0],[-124.0,44.0],[-124.0,46.3]]],
+    water: [
+      [[-89.6,48.0],[-92.1,46.75],[-90.5,46.6],[-87.5,46.5],[-85.0,46.75],[-84.6,46.5]],
+      [[-87.6,41.6],[-87.9,43.0],[-87.6,44.5],[-87.0,45.8],[-85.5,45.8],[-85.4,45.0],[-86.3,44.0],[-86.5,42.5],[-87.2,41.7]],
+      [[-84.6,46.0],[-82.5,45.3],[-82.4,43.1],[-83.5,43.6],[-83.9,44.0],[-83.3,44.5],[-84.0,45.5]],
+    ],
+    biome: (x, y) => y > 45.5 ? 'neige' : x < -103 && y < 38 ? 'desert' : 'prairie',
+  },
+};
+
+const MAP_KEYS = Object.keys(MAPS);
+function inPoly(x, y, P) { let c = false; for (let i = 0, j = P.length - 1; i < P.length; j = i++) { const xi = P[i][0], yi = P[i][1], xj = P[j][0], yj = P[j][1]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c; } return c; }
+// grille rectangulaire de tuiles qui épouse le contour d'une carte personnalisée
+function shapeGrid(def, R) {
+  let la = 0, n = 0; for (const P of def.land) for (const p of P) { la += p[1]; n++; } la /= n;
+  const k0 = Math.cos(la * Math.PI / 180), pr = P => P.map(([x, y]) => [x * k0, -y]);
+  const land = def.land.map(pr), water = (def.water || []).map(pr);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const P of land) for (const [x, y] of P) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, W = (x1 - x0) / 2, H = (y1 - y0) / 2;
+  const inside = (u, v) => land.some(P => inPoly(u, v, P)) && !water.some(P => inPoly(u, v, P));
+  const cells = sc => { const out = [], rr = Math.ceil(H / sc / (HEX * 1.5)) + 1, qq = W / sc / (HEX * SQ3);
+    for (let r = -rr; r <= rr; r++) for (let q = Math.floor(-qq - r / 2) - 1; q <= Math.ceil(qq - r / 2) + 1; q++) out.push([q, r]); return out; };
+  const at = (q, r, sc) => [cx + HEX * SQ3 * (q + r / 2) * sc, cy + HEX * 1.5 * r * sc];
+  const count = sc => { let k = 0; for (const [q, r] of cells(sc)) { const [u, v] = at(q, r, sc); if (inside(u, v)) k++; } return k; };
+  // échelle : on cherche le nombre de tuiles de terre visé
+  let lo = Math.log(Math.max(W, H) / HEX / 200), hi = Math.log(Math.max(W, H) / HEX / 2);
+  for (let i = 0; i < 18; i++) { const m = (lo + hi) / 2; if (count(Math.exp(m)) > def.size) lo = m; else hi = m; }
+  const sc = Math.exp((lo + hi) / 2), tiles = [], idx = new Map();
+  for (const [q, r] of cells(sc)) {
+    const [u, v] = at(q, r, sc);
+    tiles.push(mkTile(tiles.length, q, r, R, inside(u, v) ? 'plaine' : 'eau'));
+    idx.set(q + ',' + r, tiles.length - 1);
+  }
+  const geo = { lonlat: t => { const [u, v] = at(t.q, t.r, sc); return [u / k0, -v]; },
+    toXY: ([lon, lat]) => [(lon * k0 - cx) / sc, (-lat - cy) / sc] };
+  return { tiles, idx, geo };
+}
+function mkTile(id, q, r, R, type) {
+  return { id, q, r, x: HEX * SQ3 * (q + r / 2), y: HEX * 1.5 * r, type: type || 'plaine',
+    owner: -1, troops: 0, lancers: 0, golems: 0, mages: 0, hurt: 0, tf: 0, lf: 0, b: null, siege: null, n6: null, nb: null, shade: R() };
+}
+function genMap(radius, seed, mapKey) {
+  const R = rng(seed), def = mapKey && MAPS[mapKey] || null;
+  let tiles = [], idx = new Map(), geo = null;
+  if (def) ({ tiles, idx, geo } = shapeGrid(def, R));
+  else for (let q = -radius; q <= radius; q++) {
     for (let r = Math.max(-radius, -q - radius); r <= Math.min(radius, -q + radius); r++) {
-      tiles.push({ id: tiles.length, q, r, x: HEX * SQ3 * (q + r / 2), y: HEX * 1.5 * r, type: 'plaine',
-        owner: -1, troops: 0, lancers: 0, golems: 0, mages: 0, hurt: 0, tf: 0, lf: 0, b: null, siege: null, n6: null, nb: null, shade: R() });
+      tiles.push(mkTile(tiles.length, q, r, R));
       idx.set(q + ',' + r, tiles.length - 1);
     }
   }
@@ -118,10 +240,12 @@ function genMap(radius, seed) {
   for (const v of n) { mn = Math.min(mn, v); mx = Math.max(mx, v); }
   n = n.map(v => (v - mn) / (mx - mn || 1));
   const O = { q: 0, r: 0 };
-  for (const t of tiles) {
+  if (!def) for (const t of tiles) {
     const d = hexDist(t, O) / radius;
     t.type = (d >= 1 || d + (n[t.id] - 0.5) * 0.7 > 0.95) ? 'eau' : 'plaine';
   }
+  // carte personnalisée : les îles proches sont reliées par un isthme (3 cases d'eau au plus), les autres disparaissent
+  if (def) bridgeIslands(tiles);
   // plus grande île uniquement
   const comp = new Int32Array(tiles.length).fill(-1); let best = -1, bestSize = 0, ci = 0;
   for (const t of tiles) {
@@ -155,10 +279,22 @@ function genMap(radius, seed) {
   const ymax = Math.max(...tiles.map(t => Math.abs(t.y))) || 1;
   for (const t of tiles) {
     const v = t.y / ymax + (n[t.id] - 0.5) * 0.9;
-    t.biome = v < -0.5 ? 'neige' : v > 0.5 ? 'desert' : 'prairie';
+    t.biome = def ? def.biome(...geo.lonlat(t)) : v < -0.5 ? 'neige' : v > 0.5 ? 'desert' : 'prairie';
+  }
+  // fleuves dessinés (la Seine à Paris…) : tracés en eau, des ponts restent là où la terre serait coupée
+  if (def && def.rivers) for (const line of def.rivers) {
+    const pts = line.map(geo.toXY), done = new Set();
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const [ax, ay] = pts[i], [bx, by] = pts[i + 1], L = Math.hypot(bx - ax, by - ay), k = Math.max(1, Math.ceil(L / (HEX * 0.4)));
+      for (let j = 0; j <= k; j++) {
+        const x = ax + (bx - ax) * j / k, y = ay + (by - ay) * j / k;
+        let best = null, bd = Infinity; for (const t of land) { const d = (t.x - x) ** 2 + (t.y - y) ** 2; if (d < bd) { bd = d; best = t; } }
+        if (best && !done.has(best.id) && bd < (HEX * 1.2) ** 2) { done.add(best.id); tryWater(tiles, best); }
+      }
+    }
   }
   // barrières naturelles : rivières + lacs groupés (la terre reste toujours connexe)
-  const nRivers = radius >= 9 ? 3 : radius >= 7 ? 2 : 1;
+  const nRivers = def ? 0 : radius >= 9 ? 3 : radius >= 7 ? 2 : 1;
   for (let k = 0; k < nRivers; k++) {
     const coastLand = land.filter(t => t.type !== 'eau' && t.nb.some(j => tiles[j].type === 'eau') && hexDist(t, O) > radius * 0.5);
     if (!coastLand.length) break;
@@ -176,9 +312,9 @@ function genMap(radius, seed) {
       cur = tiles[j];
     }
   }
-  const nLakes = Math.max(2, Math.round(radius * 0.6));
+  const nLakes = def ? (def.lakes != null ? def.lakes : Math.round(def.size / 90)) : Math.max(2, Math.round(radius * 0.6));
   for (let k = 0; k < nLakes; k++) {
-    const cand = tiles.filter(t => t.type !== 'eau' && hexDist(t, O) < radius * 0.7 && t.nb.every(j => tiles[j].type !== 'eau'));
+    const cand = tiles.filter(t => t.type !== 'eau' && (def || hexDist(t, O) < radius * 0.7) && t.nb.every(j => tiles[j].type !== 'eau'));
     if (!cand.length) break;
     let c = cand[Math.floor(R() * cand.length)];
     const size = 2 + Math.floor(R() * 4);
@@ -227,7 +363,7 @@ function shuffle(a, R) { for (let i = a.length - 1; i > 0; i--) { const j = Math
 
 function createGame(o) {
   const seed = o.seed != null ? o.seed : Math.floor(Math.random() * 1e9);
-  const tiles = genMap(o.radius, seed);
+  const tiles = genMap(o.radius, seed, o.map);
   const R = rng(seed ^ 0x9e3779b9);
   const G = { t: 0, phase: 'spawn', spawnLeft: CFG.SPAWN_TIME, playT: 0, cycleT: 0, cycles: 0, tiles, players: [], regs: [], burns: [], rid: 1, oid: 1,
     events: [], R, o, seed, land: tiles.filter(t => t.type !== 'eau').length, over: false, result: null, winner: -1, winCheck: 0,
@@ -579,7 +715,7 @@ function pathTo(prev, dst) { const p = []; let c = dst; while (c !== -1 && c !==
 function activeOrders(G, pid) { const s = new Set(); for (const r of G.regs) if (r.owner === pid && !r.done && !r.rally) s.add(r.order); return s; }
 function activeAttacks(G, pid) { const s = new Set(); for (const r of G.regs) if (r.owner === pid && !r.done && !r.rally && r.atk) s.add(r.order); return s; }
 const newOrder = G => G.oid++;
-// au plus 5 mouvements d'armée, dont 2 attaques, en même temps
+// au plus 5 mouvements d'armée, dont 3 attaques, en même temps
 function canOrder(G, pid, order, atk) {
   const s = activeOrders(G, pid);
   if (order != null && s.has(order)) return true;
@@ -906,6 +1042,7 @@ function econ(G, p) {
     else if (b.t === 'barracks') { e.barracks.push(t); const k = FX.barracksKind(L); if (k === 'soldat') e.tr += FX.barracks(L); else if (k === 'lancer') { e.tr += FX.lancers(L); e.lan += FX.lancers(L); } }
   }
   e.cap += CFG.CAP_WHEAT * e.w; // le blé nourrit l'armée : il fixe sa taille maximale
+  if (G.cheat && G.cheat[p.id]) e.cap = 1e9; // mode test : armée illimitée
   for (const r of G.regs) if (r.owner === p.id && !r.done) { e.pop += r.n + CFG.GOLEM_POP * r.g; e.golems += r.g; }
   for (const t of G.tiles) if (t.siege && t.siege.by === p.id) e.pop += t.siege.n + CFG.GOLEM_POP * t.siege.g;
   for (const b of e.barracks) if (b.b.lvl >= CFG.GOLEM_LVL) { e.gol++; e.sUse += CFG.GOLEM_STONE; }
@@ -999,7 +1136,8 @@ function build(G, pid, tid, type) {
   const p = G.players[pid], t = G.tiles[tid];
   if (G.phase !== 'play' || !canBuild(G, p, t, type)) return false;
   const c = BLD[type].cost; p.w -= c.w; p.s -= c.s;
-  t.b = { t: type, lvl: 1, con: BLD[type].time || 0, conT: BLD[type].time || 0 }; p.st.built++;
+  const ct = G.cheat && G.cheat[pid] ? Math.min(1, BLD[type].time || 0) : BLD[type].time || 0; // mode test : construction quasi immédiate
+  t.b = { t: type, lvl: 1, con: ct, conT: ct }; p.st.built++;
   emit(G, { type: 'build', tile: tid });
   return true;
 }
@@ -1437,7 +1575,7 @@ function botConsolidate(G, p, ctx) {
   }
 }
 
-return { HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
+return { MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
   reach, send, defense, zoneBastion, econ, build, canBuild, canPlace, upgrade, canUpgrade, upgradable, upCost, afford, botThink,
   terrainName, BIOME, seaLinked, allied, isTraitor, proposeAlly, answerAlly, breakAlly, setRally, activeOrders, activeAttacks, canOrder, newOrder, isCoast };
 })();

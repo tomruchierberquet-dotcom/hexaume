@@ -59,7 +59,7 @@ function adminPage() {
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
   const live = [...rooms.values()].map(r => `<tr><td>${r.code}</td><td>${r.started ? (r.G && r.G.phase === 'spawn' ? 'placement' : 'en jeu') : 'salon'}</td><td>${r.clients.map(c => esc(c.name)).join(', ')}</td><td>${r.started && r.G ? Math.round(r.G.playT / 60) + ' min' : '–'}</td></tr>`).join('') || '<tr><td colspan="4">Aucune partie en cours</td></tr>';
   const days = Object.keys(stats.daily).sort().reverse().slice(0, 14).map(d => { const x = stats.daily[d]; return `<tr><td>${d}</td><td>${x.visits}</td><td>${x.visitors}</td><td>${x.games}</td><td>${x.players}</td></tr>`; }).join('');
-  const rec = stats.recent.slice(0, 25).map(g => `<tr><td>${new Date(g.at).toLocaleString('fr-FR', { timeZone: 'Europe/Paris' })}</td><td>${g.humans.map(esc).join(', ')}</td><td>${g.bots}</td><td>${g.dur != null ? Math.round(g.dur / 60) + ' min' : 'en cours'}</td><td>${g.winner ? esc(g.winner) : '–'}</td></tr>`).join('') || '<tr><td colspan="5">Aucune partie</td></tr>';
+  const rec = stats.recent.slice(0, 25).map(g => `<tr><td>${new Date(g.at).toLocaleString('fr-FR', { timeZone: 'Europe/Paris' })}</td><td>${g.humans.map(esc).join(', ')}</td><td>${esc(g.map || 'Aléatoire')}${g.pub ? ' · publique' : g.pub === false ? ' · salon privé' : ''}</td><td>${g.bots}</td><td>${g.dur != null ? Math.round(g.dur / 60) + ' min' : 'en cours'}</td><td>${g.winner ? esc(g.winner) : '–'}</td></tr>`).join('') || '<tr><td colspan="6">Aucune partie</td></tr>';
   return `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Hexaume — statistiques</title>
 <style>body{font:15px system-ui,sans-serif;background:#14181f;color:#e8e4da;margin:0;padding:16px}h1{font:700 22px Georgia,serif;margin:0 0 4px}h2{font:600 15px system-ui;margin:22px 0 8px;color:#f5c542}small{color:#8a93a0}
 .k{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.k div{background:#1f2530;border-radius:10px;padding:12px}.k b{display:block;font-size:26px}.k span{color:#8a93a0;font-size:12.5px}
@@ -69,7 +69,7 @@ table{width:100%;border-collapse:collapse;background:#1f2530;border-radius:10px;
 <h2>Aujourd'hui</h2><div class="k"><div><b>${today().visits}</b><span>ouvertures du jeu</span></div><div><b>${today().visitors}</b><span>visiteurs différents</span></div><div><b>${today().games}</b><span>parties en ligne</span></div><div><b>${today().players}</b><span>joueurs en ligne</span></div></div>
 <h2>Au total</h2><div class="k"><div><b>${stats.visits}</b><span>ouvertures du jeu</span></div><div><b>${stats.games}</b><span>parties en ligne</span></div><div><b>${stats.players}</b><span>participations</span></div></div>
 <h2>Salons et parties en cours</h2><table><tr><th>Code</th><th>État</th><th>Joueurs</th><th>Durée</th></tr>${live}</table>
-<h2>Dernières parties</h2><table><tr><th>Début</th><th>Joueurs</th><th>Bots</th><th>Durée</th><th>Vainqueur</th></tr>${rec}</table>
+<h2>Dernières parties</h2><table><tr><th>Début</th><th>Joueurs</th><th>Carte</th><th>Bots</th><th>Durée</th><th>Vainqueur</th></tr>${rec}</table>
 <h2>14 derniers jours</h2><table><tr><th>Jour</th><th>Ouvertures</th><th>Visiteurs</th><th>Parties</th><th>Joueurs</th></tr>${days}</table>
 </body></html>`;
 }
@@ -145,20 +145,49 @@ const sendTo = (c, m) => frame(c, Buffer.from(JSON.stringify(m)), 1);
 /* ---------- salons ---------- */
 const rooms = new Map();
 function newCode() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; let s; do { s = ''; for (let i = 0; i < 4; i++) s += A[Math.floor(Math.random() * A.length)]; } while (rooms.has(s)); return s; }
-function makeRoom(pub, bots) { const r = { code: newCode(), pub, bots, clients: [], G: null, started: false, timer: null, tick: 0, last: new Map(), wallsSig: '', autoAt: pub ? Date.now() + 20000 : 0 }; rooms.set(r.code, r); return r; }
+function makeRoom(pub, bots, map) { const r = { code: newCode(), pub, bots, map: map || 'random', seed: Math.floor(Math.random() * 1e9), clients: [], G: null, started: false, timer: null, tick: 0, last: new Map(), wallsSig: '', autoAt: pub ? Date.now() + OFFER_TIME : 0 }; rooms.set(r.code, r); return r; }
+
+/* ---------- parties publiques : toujours 2 cartes proposées (une aléatoire, une personnalisée), renouvelées toutes les 15 s ---------- */
+const OFFER_TIME = 15000;
+const offers = [null, null];
+function freshOffer(i) {
+  const prev = offers[i] && offers[i].map;
+  const keys = TC.MAP_KEYS.filter(k => k !== prev);
+  offers[i] = makeRoom(true, true, i === 0 ? 'random' : keys[Math.floor(Math.random() * keys.length)]);
+}
+function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, n: r.clients.length, max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)) })); }
+function pushOffers() {
+  const list = offerList();
+  const send = c => sendTo(c, { t: 'offers', list, mine: c.room && c.room.pub && !c.room.started ? c.room.code : null });
+  for (const c of lobbyless) send(c);
+  for (const r of offers) for (const c of r.clients) send(c);
+}
+function offersTick() {
+  for (let i = 0; i < 2; i++) {
+    const r = offers[i];
+    if (!r || r.started) { freshOffer(i); continue; }
+    if (Date.now() >= r.autoAt) {
+      if (r.clients.length) startRoom(r); else rooms.delete(r.code); // personne : nouvelle carte ; sinon la partie démarre avec des bots
+      freshOffer(i);
+    }
+  }
+  pushOffers();
+}
 function lobby(r) {
-  r.clients.forEach((c, i) => sendTo(c, { t: 'room', code: r.code, pub: r.pub, bots: r.bots, host: i === 0, players: r.clients.map(x => x.name), autoIn: r.pub ? Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)) : 0 }));
+  if (r.pub) return; // les parties publiques s'affichent dans le menu (cartes proposées)
+  r.clients.forEach((c, i) => sendTo(c, { t: 'room', code: r.code, pub: r.pub, bots: r.bots, map: r.map, host: i === 0, players: r.clients.map(x => x.name) }));
 }
 function joinRoom(c, r) {
   if (r.started) return sendTo(c, { t: 'err', msg: 'La partie a déjà commencé.' });
   if (r.clients.length >= MAX_PLAYERS) return sendTo(c, { t: 'err', msg: 'Salon complet.' });
   leave(c); lobbyless.delete(c); c.room = r; r.clients.push(c); lobby(r);
-  if (r.pub && r.clients.length >= MAX_PLAYERS) startRoom(r);
+  if (r.pub) { r.autoAt = Math.max(r.autoAt, Date.now() + 5000); if (r.clients.length >= MAX_PLAYERS) { startRoom(r); offersTick(); } else pushOffers(); }
 }
 function leave(c) {
   const r = c.room; if (!r) return;
   r.clients = r.clients.filter(x => x !== c); c.room = null; if (c.alive) lobbyless.add(c);
   if (r.started && r.G && c.pid >= 0) { const p = r.G.players[c.pid]; if (p && !p.bot) { p.bot = true; p.name += ' (bot)'; } } // un joueur parti est remplacé par un bot
+  if (r.pub && !r.started) { pushOffers(); return; } // une carte proposée reste proposée même vide
   if (!r.clients.length) { clearInterval(r.timer); rooms.delete(r.code); if (r.rec && r.rec.dur == null) r.rec.dur = r.G ? r.G.playT : 0; return; }
   if (!r.started) lobby(r);
 }
@@ -169,14 +198,14 @@ function startRoom(r) {
   r.started = true;
   const names = r.clients.map(c => c.name);
   const nb = r.bots ? Math.max(0, MAX_PLAYERS - names.length) : Math.max(0, 2 - names.length); // au moins 2 camps
-  const seed = Math.floor(Math.random() * 1e9);
-  r.G = TC.createGame({ radius: 10, bots: nb, diff: 'facile', humans: names, seed });
+  const seed2 = r.seed, map = TC.MAPS[r.map] ? r.map : null;
+  r.G = TC.createGame({ radius: 10, map, bots: nb, diff: 'facile', humans: names, seed: seed2 });
   r.G.spawnLeft = 20;
-  r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.orders = new Map(); sendTo(c, { t: 'start', seed, radius: 10, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
+  r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.orders = new Map(); sendTo(c, { t: 'start', seed: seed2, radius: 10, map, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
   r.last = new Map(); r.wallsSig = '';
   broadcast(r, true);
   r.timer = setInterval(() => tickRoom(r), TICK * 1000);
-  r.rec = { at: Date.now(), humans: names, bots: nb, dur: null, winner: null };
+  r.rec = { at: Date.now(), humans: names, bots: nb, map: map ? TC.MAPS[map].name : 'Aléatoire', pub: r.pub, dur: null, winner: null };
   stats.recent.unshift(r.rec); stats.recent = stats.recent.slice(0, 100);
   stats.games++; stats.players += names.length; today().games++; today().players += names.length;
 }
@@ -246,7 +275,9 @@ function onMsg(c, m) {
   if (m.t === 'hello') { c.name = String(m.name || 'Joueur').slice(0, 14) || 'Joueur'; return; }
   if (m.t === 'create') { const r = makeRoom(false, !!m.bots); joinRoom(c, r); return; }
   if (m.t === 'join') { const r = rooms.get(String(m.code || '').toUpperCase().trim()); if (!r || r.pub) return sendTo(c, { t: 'err', msg: 'Aucun salon avec ce code.' }); joinRoom(c, r); return; }
-  if (m.t === 'quick') { let r = [...rooms.values()].find(x => x.pub && !x.started && x.clients.length < MAX_PLAYERS); if (!r) r = makeRoom(true, true); joinRoom(c, r); return; }
+  if (m.t === 'offers') { sendTo(c, { t: 'offers', list: offerList(), mine: null }); return; }
+  if (m.t === 'pjoin') { const r = offers.find(x => x && x.code === m.code); if (!r || r.started) return sendTo(c, { t: 'err', msg: 'Cette carte vient de partir, choisissez-en une autre.' }); if (c.room === r) return; joinRoom(c, r); return; }
+  if (m.t === 'map') { const r = c.room; if (r && !r.pub && !r.started && r.clients[0] === c && (m.map === 'random' || TC.MAPS[m.map])) { r.map = m.map; lobby(r); } return; }
   if (m.t === 'bots') { const r = c.room; if (r && !r.started && r.clients[0] === c) { r.bots = !!m.on; lobby(r); } return; }
   if (m.t === 'startgame') { const r = c.room; if (r && !r.started && r.clients[0] === c) startRoom(r); return; }
   if (m.t === 'leave') { leave(c); return; }
@@ -276,6 +307,6 @@ function onMsg(c, m) {
 }
 
 // parties rapides : départ automatique après 20 s
-setInterval(() => { for (const r of rooms.values()) if (r.pub && !r.started) { if (Date.now() >= r.autoAt) startRoom(r); else lobby(r); } }, 1000);
+offersTick(); setInterval(offersTick, 1000);
 
 loadStats().finally(() => server.listen(PORT, () => console.log('Hexaume en ligne sur le port ' + PORT + ' · statistiques : ' + store)));
