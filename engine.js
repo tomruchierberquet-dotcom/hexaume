@@ -4,7 +4,7 @@ const TC = (() => {
 const CFG = {
   CYCLE: 10, START_TROOPS: 10, START_W: 5, START_S: 5, SPAWN_TIME: 15,
   MIN_CAPTURE: 5, CAPTURE_COST: 5, HEX_TIME: 3.0, NEUTRAL_CAPTURE: 2.5,
-  BATTLE_BASE: 0.6, BATTLE_K: 0.045, MIN_BATTLE: 2.5, MIN_BATTLE_PROT: 7, DEMOLISH: 8, MAX_ORDERS: 5, MAX_ATTACKS: 2, TRAITOR_TIME: 90, TRAITOR_MALUS: 0.7,
+  BATTLE_BASE: 1.0, BATTLE_K: 0.07, BATTLE_RUSH: 15, MIN_BATTLE: 2.5, MIN_BATTLE_PROT: 7, DEMOLISH: 8, MAX_ORDERS: 5, MAX_ATTACKS: 2, TRAITOR_TIME: 90, TRAITOR_MALUS: 0.7,
   MAX_LVL: 10, WIN_SHARE: 0.6, CRUSH_MAX: 5,
   SPAWN_DIST: 2, CAP_BASE: 10, CAP_WHEAT: 10, MIN_GARRISON: 0, // capacité d'armée = 10 + 10 par blé produit /10 s
   GOLEM_POW: 25, GOLEM_ATK: 6, GOLEM_POP: 5, GOLEM_STONE: 10, GOLEM_LVL: 10, // golem : 25 points de vie (défense) mais frappe comme 6
@@ -18,19 +18,20 @@ const TERRAIN = { plaine: 'Prairie', ble: 'Champ de blé', pierre: 'Roche', eau:
 const BIOME = { prairie: 'Prairie', desert: 'Désert', neige: 'Neige' };
 const terrainName = t => t.type === 'plaine' ? BIOME[t.biome || 'prairie'] : TERRAIN[t.type];
 const BLD = {
-  hq:       { name: 'QG',       up: { w: 0, s: 20 }, g: 1.35 },
-  mill:     { name: 'Moulin',   on: ['ble'],    cost: { w: 0, s: 5 },   up: { w: 12, s: 0 }, g: 1.35, time: 12 }, // les moulins s'améliorent avec du blé
-  quarry:   { name: 'Carrière', on: ['pierre'], cost: { w: 0, s: 5 },   up: { w: 0, s: 10 }, g: 1.35, time: 12 },
+  hq:       { name: 'QG',       up: { w: 10, s: 10 }, g: 1.35 },
+  mill:     { name: 'Moulin',   on: ['ble'],    cost: { w: 0, s: 5 },   up: { w: 12, s: 0 }, g: 1.35, time: 12 }, // les moulins s'améliorent avec du blé, les carrières avec de la pierre
+  quarry:   { name: 'Carrière', on: ['pierre'], cost: { w: 0, s: 5 },   up: { w: 0, s: 12 }, g: 1.35, time: 12 },
   bastion:  { name: 'Bastion',  on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 5 },   up: { w: 0, s: 10 }, g: 1.35, time: 20 },
-  tower:    { name: 'Tour',     on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 8 },   up: { w: 0, s: 10 }, g: 1.35, time: 20 },
-  arcane:   { name: 'Usine à sorts', on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 90 }, up: { w: 0, s: 30 }, g: 1.35, time: 45 },
-  barracks: { name: 'Caserne',  on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 20 }, up: { w: 0, s: 12 }, g: 1.35, time: 25 },
-  port:     { name: 'Port',     on: ['plaine', 'ble', 'pierre'], coast: true, cost: { w: 0, s: 10 }, up: { w: 0, s: 10 }, g: 1.35 },
+  tower:    { name: 'Tour',     on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 8 },   up: { w: 12, s: 0 }, g: 1.35, time: 20 },
+  arcane:   { name: 'Usine à sorts', on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 90 }, up: { w: 30, s: 0 }, g: 1.35, time: 45 },
+  barracks: { name: 'Caserne',  on: ['plaine', 'ble', 'pierre'], cost: { w: 0, s: 20 }, up: { w: 12, s: 0 }, g: 1.35, time: 25 },
+  port:     { name: 'Port',     on: ['plaine', 'ble', 'pierre'], coast: true, cost: { w: 0, s: 10 }, up: { w: 5, s: 5 }, g: 1.35 },
 };
 // sorts : achetés en pièces d'or ; débloqués par le niveau de la meilleure usine à sorts
 const SPELL = {
   burn:   { name: 'Terre brûlée', lvl: 1,  cost: 5, wheat: 25,  cd: 25, r: 1, dur: 30, slow: 0.4, dps: 0.6, range: 99, desc: 'ralentit et brûle les ennemis dans la zone' },
-  bolt:   { name: 'Foudre',       lvl: 5,  cost: 20, wheat: 30, cd: 35, range: 99, desc: 'tue la moitié de l’armée d’une tuile ennemie' },
+  bolt:   { name: 'Foudre',       lvl: 5,  cost: 35, wheat: 30, cd: 35, range: 99, desc: 'tue la moitié de l’armée d’une tuile ennemie' },
+  shield: { name: 'Bulle de protection', lvl: 3, cost: 25, wheat: 40, cd: 0, range: 99, own: true, desc: 'protège une de vos tuiles de la foudre ; se brise sous le plasma ou la bombe' },
   plasma: { name: 'Plasma',       lvl: 10, cost: 50, wheat: 0, cd: 60, range: 99, desc: 'détruit un bâtiment ennemi (sauf QG) et les troupes qui s’y trouvent', delay: 0.6 },
   atomic: { name: 'I am atomic',  lvl: 10, cost: 200, wheat: 0, cd: 0, range: 99, desc: 'explosion nucléaire : tout est détruit sur 7 tuiles, sauf les QG', delay: 0.4 },
 };
@@ -40,13 +41,13 @@ const FX = {
   hqCap: L => 10,
   tile: 0.5,
   mill: L => 1 + 0.75 * (L - 1),
-  quarry: L => 0.75 + 0.5 * (L - 1),
+  quarry: L => 1 + 0.75 * (L - 1), // même production qu'un moulin de même niveau
   port: L => 1 + 0.25 * (L - 1),
   barracks: L => 1 + 0.7 * (L - 1),
-  bastionDef: L => 1.4 + 0.09 * (L - 1),
+  bastionDef: L => 1.35 + 0.045 * (L - 1), // niv. 10 : ×1,75
   bastionZone: L => L >= 7 ? 2 : 1,
-  bastionGuard: L => 8 + 3 * (L - 1),
-  wallDef: L => 1.15 + 0.03 * (L - 1) + (L >= 5 ? 0.1 : 0) + (L >= 10 ? 0.15 : 0), // paliers aux niveaux 5 et 10
+  bastionGuard: L => 6 + 1.5 * (L - 1), // garnison fixe : 6 → 19
+  wallDef: L => 1.15 + 0.02 * (L - 1) + (L >= 5 ? 0.07 : 0) + (L >= 10 ? 0.1 : 0), // paliers aux niveaux 5 et 10
   // tour : archers (1-4), canon (5-9), mage (10) ; tire sur les ennemis en marche ou à l'assaut dans sa portée
   // caserne : soldats (niv. 1-4), puis uniquement des lanciers (5-9), puis uniquement des golems (10)
   barracksKind: L => L >= CFG.GOLEM_LVL ? 'golem' : L >= CFG.LANCER_LVL ? 'lancer' : 'soldat',
@@ -57,8 +58,9 @@ const FX = {
   towerDmg: L => L >= 10 ? 6 : L >= 5 ? 2.5 + 0.5 * (L - 5) : 1 + 0.25 * (L - 1),
   towerTargets: L => L >= 10 ? 2 : 1,
 };
+const HEAVY_CD = 5; // après un plasma ou une bombe, 5 s avant d'en relancer un
 const DIFF = {
-  facile:    { think: 2.6, aggro: 300, margin: 1.6,  sends: 2, econ: 0.55, keep: 0.5 },
+  facile:    { think: 3.4, aggro: 420, margin: 1.9,  sends: 1, econ: 0.4, keep: 0.5, spells: 0.25 },
   normal:    { think: 1.6, aggro: 150, margin: 1.3,  sends: 3, econ: 0.85, keep: 0.35 },
   difficile: { think: 1.0, aggro: 70,  margin: 1.12, sends: 5, econ: 1,    keep: 0.3 },
 };
@@ -218,7 +220,7 @@ function genMap(radius, seed) {
 
 /* ---------- Partie ---------- */
 function mkPlayer(id, name, color, bot) {
-  return { id, name, color, bot, alive: true, spawn: -1, hq: -1, w: CFG.START_W, s: CFG.START_S, gold: 0, cd: {}, potions: { burn: 0, bolt: 0, plasma: 0, atomic: 0 }, spawnAt: 0, tiles: 0,
+  return { id, name, color, bot, alive: true, spawn: -1, hq: -1, w: CFG.START_W, s: CFG.START_S, gold: 0, cd: {}, potions: { burn: 0, bolt: 0, shield: 0, plasma: 0, atomic: 0 }, hcd: 0, spawnAt: 0, tiles: 0,
     ai: { next: 0.4 + id * 0.23, ally: 20 + id * 7 }, elimBy: -1, st: { tilesMax: 0, troopsMade: 0, won: 0, lost: 0, kills: 0, built: 0, ups: 0 } };
 }
 function shuffle(a, R) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(R() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
@@ -358,7 +360,7 @@ function breakAlly(G, a, b) {
 function earn(G, pid, killed) { if (pid >= 0 && killed > 0) G.players[pid].gold += killed * CFG.GOLD_KILL; }
 function spellLevel(G, pid) { let L = 0; for (const t of G.tiles) if (t.owner === pid && t.b && t.b.t === 'arcane' && !t.b.con) L = Math.max(L, t.b.lvl); return L; }
 function nearOwn(G, pid, t, R) { for (const u of G.tiles) if (u.owner === pid && hexDist(u, t) <= R) return true; return false; }
-function spellReady(G, p, sp) { return Math.max(0, (p.cd[sp] || 0) - G.t); }
+function spellReady(G, p, sp) { return Math.max(0, (sp === 'plasma' || sp === 'atomic' ? p.hcd || 0 : p.cd[sp] || 0) - G.t); }
 // potions : achetées une à une à l'usine à sorts (en pièces d'or), puis utilisées sur une tuile
 function canBuyPotion(G, pid, sp) { const p = G.players[pid], S = SPELL[sp]; return !!(p && p.alive && S && G.phase === 'play' && spellLevel(G, pid) >= S.lvl && p.gold >= S.cost && p.w >= (S.wheat || 0)); }
 function buyPotion(G, pid, sp) { if (!canBuyPotion(G, pid, sp)) return false; const p = G.players[pid]; p.gold -= SPELL[sp].cost; p.w -= SPELL[sp].wheat || 0; p.potions[sp]++; return true; }
@@ -379,7 +381,10 @@ function buyMage(G, pid, tid) {
 function canCast(G, pid, sp, tid) {
   const p = G.players[pid], S = SPELL[sp], t = G.tiles[tid];
   if (!p || !p.alive || G.phase !== 'play' || !S || !t || t.type === 'eau') return false;
-  if (!(p.potions[sp] > 0) || t.owner === pid) return false; // jamais sur ses propres tuiles
+  if (!(p.potions[sp] > 0)) return false;
+  if (sp === 'shield') return t.owner === pid && t.bub == null; // la bulle se pose sur une de ses tuiles
+  if (t.owner === pid) return false; // les autres sorts jamais sur ses propres tuiles
+  if ((sp === 'plasma' || sp === 'atomic') && G.t < (p.hcd || 0)) return false; // recharge commune de 5 s
   const foe = t.owner >= 0 && t.owner !== pid && !allied(G, pid, t.owner);
   if (sp === 'bolt' && (!foe || power(t) <= 0)) return false;
   if (sp === 'plasma' && (!foe || !t.b || t.b.t === 'hq')) return false;
@@ -390,6 +395,13 @@ function cast(G, pid, sp, tid) {
   const p = G.players[pid], S = SPELL[sp], t = G.tiles[tid];
   p.potions[sp]--;
   const victim = t.owner;
+  if (sp === 'plasma' || sp === 'atomic') p.hcd = G.t + HEAVY_CD;
+  if (sp === 'shield') { t.bub = pid; emit(G, { type: 'spell', sp, tile: tid, by: pid }); return true; }
+  if (sp === 'bolt' && t.bub != null) { // la bulle encaisse la foudre sans se briser
+    emit(G, { type: 'spell', sp, tile: tid, by: pid, k: 0, blocked: true });
+    noteTo(G, pid, 'La bulle de protection a arrêté votre foudre', 'warn', tid); noteTo(G, victim, `Votre bulle a arrêté la foudre de ${p.name}`, 'good', tid);
+    return true;
+  }
   if (sp === 'burn') G.burns.push({ c: tid, r: S.r, by: pid, until: G.t + S.dur, dur: S.dur });
   else if (sp === 'bolt') {
     const plain = t.troops - t.lancers, kp = Math.ceil(plain / 2), kl = Math.ceil(t.lancers / 2), kg = Math.floor(t.golems / 2);
@@ -585,7 +597,7 @@ function launch(G, pid, s, dstId, n, rc, rally, g, order, l) {
   s.troops -= n; s.lancers -= l; s.golems -= g; s.mages -= m;
   const d = G.tiles[dstId];
   G.regs.push({ id: G.rid++, owner: pid, n, g, l, m, path: pathTo(rc.prev, dstId), seg: 0, t: 0, rally: !!rally, order: order == null ? newOrder(G) : order,
-    atk: d.owner !== pid && !allied(G, pid, d.owner), gift: allied(G, pid, d.owner) });
+    atk: d.owner !== pid && !allied(G, pid, d.owner), gift: allied(G, pid, d.owner), tgt: d.owner });
   return true;
 }
 function ratioAmount(t, ratio) {
@@ -690,7 +702,7 @@ function arrive(G, r) {
 }
 function capture(G, t, P, n, g, l, m, hurt) {
   const old = t.owner;
-  t.owner = P.id; t.troops = n; t.lancers = Math.min(n, l || 0); t.golems = g || 0; t.mages = Math.min(t.golems, m || 0); t.hurt = n + g > 0 ? hurt || 0 : 0; t.tf = 0;
+  t.owner = P.id; delete t.bub; t.troops = n; t.lancers = Math.min(n, l || 0); t.golems = g || 0; t.mages = Math.min(t.golems, m || 0); t.hurt = n + g > 0 ? hurt || 0 : 0; t.tf = 0;
   if (t.b) delete t.b.rally;
   dropRalliesTo(G, t, old);
 }
@@ -699,7 +711,7 @@ function eliminate(G, E, P) {
   P.w += E.w; P.s += E.s; E.w = 0; E.s = 0;
   for (const k of [...G.ally]) if (k.split('-').map(Number).includes(E.id)) G.ally.delete(k);
   for (const u of G.tiles) {
-    if (u.owner === E.id) { u.owner = -1; u.troops = 0; u.lancers = 0; u.golems = 0; u.mages = 0; u.hurt = 0; u.tf = 0; if (u.b) delete u.b.rally; }
+    if (u.owner === E.id) { delete u.bub; u.owner = -1; u.troops = 0; u.lancers = 0; u.golems = 0; u.mages = 0; u.hurt = 0; u.tf = 0; if (u.b) delete u.b.rally; }
     if (u.siege && u.siege.by === E.id) u.siege = null;
   }
   for (const r of G.regs) if (r.owner === E.id) r.done = true;
@@ -759,7 +771,7 @@ function battleStep(G, t, dt) {
     // milice neutre : 5 soldats gris qui se battent ; les deux camps fondent au même rythme
     const left = () => CFG.CAPTURE_COST - (s.gd || 0);
     if (s.n + s.g > 0) {
-      const r0 = CFG.CAPTURE_COST / CFG.NEUTRAL_CAPTURE * crush(s.ap, left()) * dt;
+      const r0 = CFG.CAPTURE_COST / CFG.NEUTRAL_CAPTURE * crush(s.ap, left()) * (1 + Math.max(0, s.t - CFG.BATTLE_RUSH) / 6) * dt;
       const toMil = Math.min(r0 * rho(s.n, s.l, s.g, s.m), left()), toA = Math.min(r0, s.ap);
       s.gd = (s.gd || 0) + toMil; harmR(s, toA); s.ap = regPow(s);
     }
@@ -769,7 +781,7 @@ function battleStep(G, t, dt) {
       emit(G, { type: 'cap', tile: t.id, by: P.id, cost: CFG.CAPTURE_COST });
     } else if (s.n + s.g <= 0) {
       // des renforts du même joueur sont en route : la milice blessée les attend
-      if (G.regs.some(r => !r.done && r.owner === s.by && r.path[r.path.length - 1] === t.id)) { s.ap = 0; return; }
+      if (G.regs.some(r => !r.done && r.owner === s.by && r.path[r.path.length - 1] === t.id && r.path.length - 1 - r.seg <= 1)) { s.ap = 0; return; }
       t.siege = null;
       noteTo(G, P.id, `Attaque repoussée par la milice neutre (${Math.ceil(left())} restant${left() > 1 ? 's' : ''})`, 'bad', t.id);
       emit(G, { type: 'hold', tile: t.id });
@@ -780,7 +792,8 @@ function battleStep(G, t, dt) {
   const d = defense(G, t);
   if (d.g + d.guard > 0 && s.n + s.g > 0) {
     // chaque camp perd des points de vie selon la force de frappe de l'autre (golems solides, magiciens dévastateurs)
-    const S2 = (CFG.BATTLE_BASE + CFG.BATTLE_K * Math.min(s.ap, d.D)) * crush(s.ap, d.D) * dt;
+    const rush = 1 + Math.max(0, s.t - CFG.BATTLE_RUSH) / 6; // un combat qui s'éternise s'accélère
+    const S2 = (CFG.BATTLE_BASE + CFG.BATTLE_K * Math.min(s.ap, d.D)) * crush(s.ap, d.D) * rush * dt;
     const rA = rho(s.n, s.l, s.g, s.m), rD = rho(t.troops, t.lancers, t.golems, t.mages, d.guard);
     earn(G, t.owner, harmR(s, Math.min(S2 * rD, s.ap))); s.ap = regPow(s); // le défenseur gagne de l'or sur les assaillants tués
     let hit = S2 * rA / d.mult;
@@ -1053,6 +1066,17 @@ function step(G, dt) {
       if (r.seg >= r.path.length - 1) { r.seg = r.path.length - 1; r.t = 0; }
       break;
     }
+    // cible tombée entre d'autres mains avant l'arrivée : la troupe s'arrête sur sa dernière tuile, sans disparaître
+    if (!r.done && r.atk && !r.rally) {
+      const dst = G.tiles[r.path[r.path.length - 1]];
+      if (dst.owner >= 0 && dst.owner !== r.owner && (dst.owner !== r.tgt || allied(G, r.owner, dst.owner)) && r.path.length > 1) {
+        let i = Math.min(r.seg, r.path.length - 2); while (i >= 0 && G.tiles[r.path[i]].owner !== r.owner) i--;
+        noteTo(G, r.owner, 'Cible prise par un autre : la troupe s\'arrête', 'warn', i >= 0 ? r.path[i] : -1);
+        if (i < 0) { r.done = true; any = true; continue; }
+        r.path = r.path.slice(0, i + 1); r.atk = false; r.gift = false;
+        if (r.seg >= r.path.length - 1) { r.seg = r.path.length - 1; r.t = 0; }
+      }
+    }
     if (r.done) continue;
     r.t += dt * slowAt(G, r);
     while (r.t >= CFG.HEX_TIME && r.seg < r.path.length - 1) { r.t -= CFG.HEX_TIME; r.seg++; }
@@ -1076,6 +1100,7 @@ function step(G, dt) {
       const c = G.tiles[k.tile]; let killed = 0;
       for (const t of G.tiles) {
         if (hexDist(t, c) > 1 || t.type === 'eau' || (t.b && t.b.t === 'hq')) continue;
+        if (t.bub != null) { delete t.bub; emit(G, { type: 'bubPop', tile: t.id }); noteTo(G, t.owner, 'Votre bulle a encaissé la bombe et s\'est brisée', 'warn', t.id); continue; }
         killed += t.troops + t.golems; if (t.siege) killed += t.siege.n + t.siege.g;
         if (t.b) { dropRalliesTo(G, t, -1); t.b = null; }
         t.troops = 0; t.lancers = 0; t.golems = 0; t.mages = 0; t.hurt = 0; t.siege = null;
@@ -1087,7 +1112,8 @@ function step(G, dt) {
     }
     for (const k of G.strikes) if (G.t >= k.at && !k.done) {
       const t = G.tiles[k.tile], P = G.players[k.by];
-      if (t.b && t.b.t !== 'hq') {
+      if (t.bub != null) { delete t.bub; emit(G, { type: 'bubPop', tile: t.id }); noteTo(G, t.owner, `Votre bulle a encaissé le plasma de ${P.name} et s'est brisée`, 'warn', t.id); noteTo(G, P.id, 'Le plasma a brisé une bulle de protection', 'warn', t.id); }
+      else if (t.b && t.b.t !== 'hq') {
         const name = BLD[t.b.t].name, victim = t.owner;
         t.b = null; dropRalliesTo(G, t, -1);
         const killed = t.troops + t.golems; t.hurt = 0; t.troops = 0; t.lancers = 0; t.golems = 0; t.mages = 0;
@@ -1156,9 +1182,9 @@ function botThink(G, p) {
 }
 // sorts des bots : plasma sur un bâtiment de front, foudre sur la plus grosse armée voisine, terre brûlée devant une attaque
 function botSpells(G, p, ctx) {
-  const L = spellLevel(G, p.id); if (!L || G.R() > 0.5) return;
+  const L = spellLevel(G, p.id); if (!L || G.R() > (G.diff.spells || 0.5)) return;
   for (const t of ctx.my) if (t.b && t.b.t === 'arcane' && canBuyMage(G, p.id, t.id) && G.R() < 0.5) buyMage(G, p.id, t.id);
-  for (const sp of ['atomic', 'plasma', 'bolt', 'burn']) if (p.potions[sp] < 1 && canBuyPotion(G, p.id, sp)) { buyPotion(G, p.id, sp); break; }
+  for (const sp of ['atomic', 'plasma', 'bolt', 'shield', 'burn']) if (p.potions[sp] < 1 && canBuyPotion(G, p.id, sp)) { buyPotion(G, p.id, sp); break; }
   const foe = u => u.owner >= 0 && u.owner !== p.id && !allied(G, p.id, u.owner);
   if (p.potions.atomic > 0) {
     let best = null, bs = 40;
@@ -1172,12 +1198,17 @@ function botSpells(G, p, ctx) {
   }
   if (p.potions.plasma > 0) {
     let best = null, bs = 0;
-    for (const u of G.tiles) if (foe(u) && u.b && u.b.t !== 'hq' && !u.b.con) { const sc = { bastion: 5, tower: 5, barracks: 4, arcane: 4 }[u.b.t] || 2; if (sc > bs && canCast(G, p.id, 'plasma', u.id) && nearOwn(G, p.id, u, 4)) { bs = sc; best = u; } }
+    for (const u of G.tiles) if (foe(u) && u.b && u.b.t !== 'hq' && !u.b.con && u.bub == null) { const sc = { bastion: 5, tower: 5, barracks: 4, arcane: 4 }[u.b.t] || 2; if (sc > bs && canCast(G, p.id, 'plasma', u.id) && nearOwn(G, p.id, u, 4)) { bs = sc; best = u; } }
     if (best && cast(G, p.id, 'plasma', best.id)) return;
+  }
+  if (p.potions.shield > 0) { // bulle sur sa plus grosse garnison exposée
+    let best = null, bs = 12;
+    for (const u of ctx.my) if (u.bub == null && power(u) > bs && ctx.enemyAdj.has(u.id)) { bs = power(u); best = u; }
+    if (best && cast(G, p.id, 'shield', best.id)) return;
   }
   if (p.potions.bolt > 0) {
     let best = null, bs = 15;
-    for (const u of G.tiles) if (foe(u) && power(u) > bs && canCast(G, p.id, 'bolt', u.id) && nearOwn(G, p.id, u, 4)) { bs = power(u); best = u; }
+    for (const u of G.tiles) if (foe(u) && u.bub == null && power(u) > bs && canCast(G, p.id, 'bolt', u.id) && nearOwn(G, p.id, u, 4)) { bs = power(u); best = u; }
     if (best && cast(G, p.id, 'bolt', best.id)) return;
   }
   if (p.potions.burn > 0) {
@@ -1252,13 +1283,20 @@ function botEconomy(G, p, ctx) {
   ups.sort((a, b) => a.sc - b.sc);
   for (const u of ups) { if (acts >= 3) break; if (upgrade(G, p.id, u.t.id)) acts++; }
 }
+function armyOf(G, id) { let a = 0; for (const t of G.tiles) if (t.owner === id) a += power(t); for (const r of G.regs) if (r.owner === id && !r.done) a += regPow(r); return a; }
 function botDiplomacy(G, p) {
-  // rupture opportuniste : allié voisin bien plus faible
+  // trahison opportuniste : plus le bot écrase son allié (terres + armée), plus il a de chances de rompre
+  let tempted = false;
   for (const o of G.players) {
     if (!o.alive || !allied(G, p.id, o.id)) continue;
     const adj = G.tiles.some(t => t.owner === p.id && t.nb.some(j => G.tiles[j].owner === o.id));
-    if (adj && p.tiles > o.tiles * 2.2 && G.R() < 0.25) { breakAlly(G, p.id, o.id); return; }
+    const ratio = 0.5 * p.tiles / Math.max(1, o.tiles) + 0.5 * armyOf(G, p.id) / Math.max(5, armyOf(G, o.id));
+    if (ratio < 1.5) continue;
+    tempted = true;
+    const chance = Math.min(0.9, 0.3 + 0.3 * (ratio - 1.5)) * (adj ? 1 : 0.5);
+    if (G.R() < chance) { breakAlly(G, p.id, o.id); return; }
   }
+  if (tempted) p.ai.ally = 8 + G.R() * 10; // nettement plus fort qu'un allié : il y repense bientôt
   if (allyCount(G, p.id) >= 2 || G.R() < 0.4) return;
   const cands = G.players.filter(o => o.alive && o.id !== p.id && !allied(G, p.id, o.id) && !isTraitor(G, o.id) && !(p.ai.wronged && p.ai.wronged[o.id]));
   if (!cands.length) return;
@@ -1399,7 +1437,7 @@ function botConsolidate(G, p, ctx) {
   }
 }
 
-return { canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
+return { HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
   reach, send, defense, zoneBastion, econ, build, canBuild, canPlace, upgrade, canUpgrade, upgradable, upCost, afford, botThink,
   terrainName, BIOME, seaLinked, allied, isTraitor, proposeAlly, answerAlly, breakAlly, setRally, activeOrders, activeAttacks, canOrder, newOrder, isCoast };
 })();

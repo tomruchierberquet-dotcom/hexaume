@@ -193,11 +193,11 @@ function snapshot(r, full) {
   S.tiles = [];
   for (const t of G.tiles) {
     if (t.type === 'eau') continue;
-    const row = [t.id, t.owner, t.troops, t.lancers, t.golems, t.mages, +(t.hurt || 0).toFixed(3), t.b, t.siege];
+    const row = [t.id, t.owner, t.troops, t.lancers, t.golems, t.mages, +(t.hurt || 0).toFixed(3), t.b, t.siege, t.bub == null ? null : t.bub];
     const sig = JSON.stringify(row);
     if (full || r.last.get(t.id) !== sig) { S.tiles.push(row); r.last.set(t.id, sig); }
   }
-  S.players = G.players.map(p => ({ id: p.id, name: p.name, color: p.color, bot: p.bot, alive: p.alive, spawn: p.spawn, hq: p.hq, w: p.w, s: p.s, gold: p.gold, potions: p.potions, tiles: p.tiles, elimBy: p.elimBy }));
+  S.players = G.players.map(p => ({ id: p.id, name: p.name, color: p.color, bot: p.bot, alive: p.alive, spawn: p.spawn, hq: p.hq, w: p.w, s: p.s, gold: p.gold, potions: p.potions, hcd: p.hcd || 0, tiles: p.tiles, elimBy: p.elimBy }));
   S.regs = G.regs.map(regData);
   S.ally = [...G.ally]; S.traitor = G.traitor; S.props = G.props; S.burns = G.burns; S.strikes = G.strikes || [];
   const wsig = JSON.stringify([[...(G.walls || [])], G.wallPaths, [...(G.gates || [])]]);
@@ -209,7 +209,7 @@ function snapshot(r, full) {
 function view(S, pid) {
   const m = id => (typeof id === 'number' && id >= 0 ? M(id, pid) : id);
   const V = Object.assign({}, S);
-  V.tiles = S.tiles.map(a => [a[0], m(a[1]), a[2], a[3], a[4], a[5], a[6], a[7], a[8] ? Object.assign({}, a[8], { by: m(a[8].by) }) : null]);
+  V.tiles = S.tiles.map(a => [a[0], m(a[1]), a[2], a[3], a[4], a[5], a[6], a[7], a[8] ? Object.assign({}, a[8], { by: m(a[8].by) }) : null, m(a[9])]);
   V.players = []; for (const p of S.players) V.players[m(p.id)] = Object.assign({}, p, { id: m(p.id), elimBy: m(p.elimBy) });
   V.regs = S.regs.map(x => Object.assign({}, x, { owner: m(x.owner) }));
   V.ally = S.ally.map(k => { const [a, b] = k.split('-').map(Number).map(m); return a < b ? a + '-' + b : b + '-' + a; });
