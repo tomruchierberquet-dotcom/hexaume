@@ -9,6 +9,7 @@ const TC = require('./engine.js');
 const PORT = process.env.PORT || 3000;
 const INDEX = path.join(__dirname, 'public', 'index.html');
 const ADMIN_GAME = path.join(__dirname, 'private', 'admin.html');
+if (process.env.HX_TIDE) TC.CFG.TIDE_FIRST = +process.env.HX_TIDE; // tests uniquement
 const MAX_PLAYERS = 8, TICK = 0.05, SEND_EVERY = 4; // 20 pas/s, état envoyé 5 fois/s
 
 /* ---------- statistiques d'utilisation (page /admin, protégée par ADMIN_KEY) ---------- */
@@ -287,21 +288,22 @@ const sendTo = (c, m) => frame(c, Buffer.from(JSON.stringify(m)), 1);
 /* ---------- salons ---------- */
 const rooms = new Map();
 function newCode() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; let s; do { s = ''; for (let i = 0; i < 4; i++) s += A[Math.floor(Math.random() * A.length)]; } while (rooms.has(s)); return s; }
-function makeRoom(pub, bots, map, teams) { const r = { code: newCode(), pub, bots, fake: pub ? Math.floor(Math.random() * 3) : 0, humAt: 0, map: map || 'random', teams: teams || 0, seed: Math.floor(Math.random() * 1e9), clients: [], G: null, started: false, timer: null, tick: 0, last: new Map(), wallsSig: '', autoAt: pub ? Date.now() + OFFER_TIME : 0 }; rooms.set(r.code, r); return r; }
+function makeRoom(pub, bots, map, teams, mode) { const r = { code: newCode(), pub, bots, mode: mode || 'classic', fake: pub ? Math.floor(Math.random() * 3) : 0, humAt: 0, map: map || 'random', teams: teams || 0, seed: Math.floor(Math.random() * 1e9), clients: [], G: null, started: false, timer: null, tick: 0, last: new Map(), wallsSig: '', autoAt: pub ? Date.now() + OFFER_TIME : 0 }; rooms.set(r.code, r); return r; }
 
 /* ---------- parties publiques : toujours 3 cartes proposées, renouvelées toutes les 15 s ----------
-   0 : carte aléatoire, chacun pour soi ; 1 : carte personnalisée, chacun pour soi ; 2 : en équipes (2 ou 4), carte aléatoire ou personnalisée */
+   0 : chacun pour soi (carte aléatoire ou personnalisée) ; 1 : en équipes (2 ou 4) ; 2 : mode spécial, Marée montante et Reliques en alternance */
 const OFFER_TIME = 15000;
 const offers = [null, null, null];
 const pick = a => a[Math.floor(Math.random() * a.length)];
 function freshOffer(i) {
   const prev = offers[i] && offers[i].map;
   const keys = TC.MAP_KEYS.filter(k => k !== prev);
-  if (i === 0) offers[i] = makeRoom(true, true, 'random');
-  else if (i === 1) offers[i] = makeRoom(true, true, pick(keys));
-  else offers[i] = makeRoom(true, true, Math.random() < 0.4 ? 'random' : pick(keys), Math.random() < 0.5 ? 2 : 4);
+  const prevMode = offers[i] && offers[i].mode;
+  if (i === 0) offers[i] = makeRoom(true, true, Math.random() < 0.45 ? 'random' : pick(keys));
+  else if (i === 1) offers[i] = makeRoom(true, true, Math.random() < 0.4 ? 'random' : pick(keys), Math.random() < 0.5 ? 2 : 4);
+  else offers[i] = makeRoom(true, true, Math.random() < 0.5 ? 'random' : pick(keys), 0, prevMode === 'tide' ? 'relic' : 'tide');
 }
-function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, teams: r.teams, n: Math.min(MAX_PLAYERS, r.clients.length + r.fake), max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)), ms: Math.max(0, r.autoAt - Date.now()) })); }
+function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, teams: r.teams, mode: r.mode, n: Math.min(MAX_PLAYERS, r.clients.length + r.fake), max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)), ms: Math.max(0, r.autoAt - Date.now()) })); }
 function pushOffers() {
   const list = offerList();
   const send = c => sendTo(c, { t: 'offers', list, mine: c.room && c.room.pub && !c.room.started ? c.room.code : null });
@@ -327,7 +329,7 @@ function offersTick() {
 }
 function lobby(r) {
   if (r.pub) return; // les parties publiques s'affichent dans le menu (cartes proposées)
-  r.clients.forEach((c, i) => sendTo(c, { t: 'room', code: r.code, pub: r.pub, bots: r.bots, map: r.map, teams: r.teams, host: i === 0, you: i, players: r.clients.map(x => x.name), team: r.clients.map(x => x.team) }));
+  r.clients.forEach((c, i) => sendTo(c, { t: 'room', code: r.code, pub: r.pub, bots: r.bots, map: r.map, mode: r.mode, teams: r.teams, host: i === 0, you: i, players: r.clients.map(x => x.name), team: r.clients.map(x => x.team) }));
 }
 function joinRoom(c, r) {
   if (r.started) return sendTo(c, { t: 'err', msg: 'La partie a déjà commencé.' });
@@ -344,15 +346,38 @@ function teamOf(r, nHum, nBots) {
   for (let i = 0; i < nBots; i++) { let k = 0; for (let j = 1; j < T; j++) if (size[j] < size[k]) k = j; out.push(k); size[k]++; }
   return out;
 }
-function leave(c) {
+// hard : le joueur quitte vraiment (bouton Quitter, page fermée) ; sinon (connexion coupée, écran quitté sur mobile)
+// sa place lui est gardée : un bot joue pour lui en attendant et il peut revenir dans la partie
+const GRACE = 10 * 60 * 1000; // partie sans aucun joueur connecté : fermée au bout de 10 min
+function leave(c, hard) {
   const r = c.room; if (!r) return;
   r.clients = r.clients.filter(x => x !== c); c.room = null; if (c.alive) lobbyless.add(c);
-  if (r.started && r.G && c.pid >= 0) { const p = r.G.players[c.pid]; if (p && !p.bot) { p.bot = true; p.name += ' (bot)'; } } // un joueur parti est remplacé par un bot
+  if (r.started && r.G && c.pid >= 0) {
+    const p = r.G.players[c.pid]; if (p && !p.bot) { p.bot = true; p.afk = true; } // un bot prend sa place ; des « z z z » flottent au-dessus de son QG
+    if (hard && r.seats) r.seats[c.pid] = null;
+  }
   if (r.pub && !r.started) { pushOffers(); return; } // une carte proposée reste proposée même vide
-  if (!r.clients.length) { clearInterval(r.timer); rooms.delete(r.code); if (r.rec && r.rec.dur == null) r.rec.dur = r.G ? r.G.playT : 0; return; }
+  if (!r.clients.length) {
+    const back = r.started && r.G && r.G.winner < 0 && r.seats && r.seats.some(Boolean);
+    if (back) { r.emptyAt = r.emptyAt || Date.now(); return; } // quelqu'un peut encore revenir : la partie continue
+    closeRoom(r); return;
+  }
   if (!r.started) lobby(r);
 }
-function drop(c) { if (!c.alive) return; c.alive = false; lobbyless.delete(c); leave(c); }
+function closeRoom(r) { clearInterval(r.timer); rooms.delete(r.code); if (r.rec && r.rec.dur == null) r.rec.dur = r.G ? r.G.playT : 0; }
+function drop(c) { if (!c.alive) return; c.alive = false; lobbyless.delete(c); leave(c, false); }
+// retour d'un joueur dans sa partie (connexion rétablie, page rechargée)
+function rejoin(c, code, key) {
+  const r = rooms.get(String(code || '')), pid = r && r.seats ? r.seats.findIndex(x => x && x.key === key) : -1;
+  if (!r || !r.started || !r.G || pid < 0 || r.G.winner >= 0) return sendTo(c, { t: 'gone' });
+  for (const o of r.clients.filter(x => x.pid === pid)) { r.clients = r.clients.filter(x => x !== o); o.room = null; try { o.socket.destroy(); } catch (e) {} }
+  if (c.room && c.room !== r) leave(c, true);
+  lobbyless.delete(c); c.room = r; c.pid = pid; c.ack = 0; c.orders = new Map(); c.ready = true; r.clients.push(c); r.emptyAt = 0;
+  const p = r.G.players[pid]; if (p && p.alive && p.afk) { p.bot = false; p.afk = false; }
+  const tOf = r.tOf, names = r.names;
+  sendTo(c, { t: 'start', re: true, key, code: r.code, seed: r.seed2, radius: 10, map: r.map2, mode: r.G.mode, teams: r.G.teams || 0, teamOf: tOf ? mapArr(tOf, pid) : null, humans: names.length, bots: r.nb, you: pid, names: mapArr(names, pid) });
+  sendTo(c, Object.assign({ t: 'st', full: true, ack: 0 }, view(snapshot(r, true, true), pid)));
+}
 
 function startRoom(r) {
   if (r.started) return;
@@ -361,17 +386,20 @@ function startRoom(r) {
   const nb = r.bots ? Math.max(0, MAX_PLAYERS - names.length) : Math.max(0, 2 - names.length); // au moins 2 camps
   const seed2 = r.seed, map = TC.MAPS[r.map] ? r.map : null;
   const teams = r.teams === 2 || r.teams === 4 ? r.teams : 0, tOf = teams ? teamOf(r, names.length, nb) : null;
-  r.G = TC.createGame({ radius: 10, map, bots: nb, diff: 'facile', humans: names, seed: seed2, teams, teamOf: tOf });
+  const mode = r.mode || 'classic';
+  r.G = TC.createGame({ radius: 10, map, bots: nb, diff: 'facile', humans: names, seed: seed2, teams, teamOf: tOf, mode });
   r.G.spawnLeft = 20;
   if (process.env.HX_RICH) for (let i = 0; i < names.length; i++) { r.G.players[i].w = 500; r.G.players[i].s = 500; } // tests uniquement
-  r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.ack = 0; c.orders = new Map(); sendTo(c, { t: 'start', seed: seed2, radius: 10, map, teams, teamOf: tOf ? mapArr(tOf, i) : null, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
+  r.seed2 = seed2; r.map2 = map; r.tOf = tOf; r.names = names; r.nb = nb;
+  r.seats = r.clients.map(() => ({ key: crypto.randomBytes(8).toString('hex') }));
+  r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.ack = 0; c.orders = new Map(); sendTo(c, { t: 'start', key: r.seats[i].key, code: r.code, seed: seed2, radius: 10, map, mode, teams, teamOf: tOf ? mapArr(tOf, i) : null, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
   r.last = new Map(); r.wallsSig = '';
   broadcast(r, true);
   r.timer = setInterval(() => tickRoom(r), TICK * 1000);
-  r.rec = { at: Date.now(), humans: names, bots: nb, map: (map ? TC.MAPS[map].name : 'Aléatoire') + (teams ? ` · ${teams} équipes` : ''), pub: r.pub, dur: null, winner: null };
+  r.rec = { at: Date.now(), humans: names, bots: nb, map: (map ? TC.MAPS[map].name : 'Aléatoire') + (teams ? ` · ${teams} équipes` : '') + (mode === 'tide' ? ' · Marée montante' : mode === 'relic' ? ' · Reliques' : ''), pub: r.pub, dur: null, winner: null };
   stats.recent.unshift(r.rec); stats.recent = stats.recent.slice(0, 100);
   stats.games++; stats.players += names.length; today().games++; today().players += names.length;
-  stats.hours[parisHour()]++; const mk = teams ? 'teams' : r.pub ? 'pub' : 'priv'; stats.modes[mk] = (stats.modes[mk] || 0) + 1; const mn = map ? TC.MAPS[map].name : 'Aléatoire'; stats.maps[mn] = (stats.maps[mn] || 0) + 1;
+  stats.hours[parisHour()]++; const mk = mode !== 'classic' ? mode : teams ? 'teams' : r.pub ? 'pub' : 'priv'; stats.modes[mk] = (stats.modes[mk] || 0) + 1; const mn = map ? TC.MAPS[map].name : 'Aléatoire'; stats.maps[mn] = (stats.maps[mn] || 0) + 1;
   for (const c of r.clients) { const u = touch(c.uid, c.name, true); if (u) u.o++; }
 }
 const mapArr = (arr, pid) => arr.map((_, i) => arr[M(i, pid)]);
@@ -379,6 +407,7 @@ const M = (id, pid) => id === pid ? 0 : id === 0 ? pid : id; // vue de chaque jo
 
 function tickRoom(r) {
   const G = r.G;
+  if (!r.clients.length && (G.winner >= 0 || (r.emptyAt && Date.now() - r.emptyAt > GRACE))) { closeRoom(r); return; }
   TC.step(G, TICK);
   if (G.winner >= 0 && r.rec && !r.rec.winner) { r.rec.winner = G.players[G.winner].name; r.rec.dur = G.playT; }
   r.events = (r.events || []).concat(G.events.splice(0));
@@ -387,20 +416,25 @@ function tickRoom(r) {
 
 /* ---------- état envoyé : commun, puis traduit pour chaque joueur ---------- */
 function regData(x) { return { id: x.id, owner: x.owner, n: x.n, g: x.g, l: x.l || 0, m: x.m || 0, path: x.path, seg: x.seg, t: x.t, rally: x.rally, atk: x.atk, gift: x.gift, hurt: x.hurt || 0, order: x.order }; }
-function snapshot(r, full) {
+function snapshot(r, full, solo) {
   const G = r.G, S = { gt: G.t, phase: G.phase, spawnLeft: G.spawnLeft, playT: G.playT, cycleT: G.cycleT, cycles: G.cycles, winner: G.winner };
   S.tiles = [];
   for (const t of G.tiles) {
     if (t.type === 'eau') continue;
     const row = [t.id, t.owner, t.troops, t.lancers, t.golems, t.mages, +(t.hurt || 0).toFixed(3), t.b, t.siege, t.bub == null ? null : t.bub];
     const sig = JSON.stringify(row);
-    if (full || r.last.get(t.id) !== sig) { S.tiles.push(row); r.last.set(t.id, sig); }
+    if (solo) S.tiles.push(row);
+    else if (full || r.last.get(t.id) !== sig) { S.tiles.push(row); r.last.set(t.id, sig); }
   }
-  S.players = G.players.map(p => ({ id: p.id, name: p.name, color: p.color, civ: p.civ, bot: p.bot, alive: p.alive, spawn: p.spawn, hq: p.hq, w: p.w, s: p.s, gold: p.gold, potions: p.potions, hcd: p.hcd || 0, tiles: p.tiles, elimBy: p.elimBy }));
+  S.players = G.players.map(p => ({ id: p.id, name: p.name, color: p.color, civ: p.civ, bot: p.bot, afk: !!p.afk, alive: p.alive, spawn: p.spawn, hq: p.hq, w: p.w, s: p.s, gold: p.gold, potions: p.potions, hcd: p.hcd || 0, tiles: p.tiles, elimBy: p.elimBy }));
   S.regs = G.regs.map(regData);
+  S.closed = [...(G.closed || [])]; S.breach = {}; for (const k in G.breach || {}) if (G.breach[k] > G.t) S.breach[k] = G.breach[k];
   S.ally = [...G.ally]; S.traitor = G.traitor; S.props = G.props; S.burns = G.burns; S.strikes = G.strikes || [];
+  if (G.mode === 'tide') { S.water = G.sunk || []; S.sinking = G.sinking || []; S.sinkAt = G.sinkAt || 0; S.tideAt = G.tideAt; }
+  if (G.mode === 'relic') { S.relics = G.relics; S.relicLead = G.relicLead; S.relicT = G.relicLead !== -1 ? G.relicHold[G.relicLead] || 0 : 0; }
   const wsig = JSON.stringify([[...(G.walls || [])], G.wallPaths, [...(G.gates || [])]]);
-  if (full || wsig !== r.wallsSig) { r.wallsSig = wsig; S.walls = [...(G.walls || [])]; S.wallPaths = G.wallPaths || []; S.fortBas = [...(G.fortBas || [])]; S.encl = [...(G.encl || [])]; S.gates = [...(G.gates || [])]; }
+  if (solo || full || wsig !== r.wallsSig) { if (!solo) r.wallsSig = wsig; S.walls = [...(G.walls || [])]; S.wallPaths = G.wallPaths || []; S.fortBas = [...(G.fortBas || [])]; S.encl = [...(G.encl || [])]; S.gates = [...(G.gates || [])]; }
+  if (solo) { S.ev = []; return S; }
   S.ev = (r.events || []).map(e => (e.reg ? Object.assign({}, e, { reg: regData(e.reg) }) : e));
   r.events = [];
   return S;
@@ -417,6 +451,7 @@ function view(S, pid) {
   V.burns = S.burns.map(b => Object.assign({}, b, { by: m(b.by) }));
   V.strikes = S.strikes.map(b => Object.assign({}, b, { by: m(b.by) }));
   V.winner = m(S.winner);
+  if (typeof S.relicLead === 'number') V.relicLead = m(S.relicLead);
   if (S.walls) { V.walls = S.walls.map(([id, w]) => [id, Object.assign({}, w, { o: m(w.o) })]); V.wallPaths = S.wallPaths.map(w => Object.assign({}, w, { owner: m(w.owner) })); V.encl = S.encl.map(([id, e]) => [id, Object.assign({}, e, { o: m(e.o) })]); }
   V.ev = [];
   for (const e of S.ev) {
@@ -425,6 +460,7 @@ function view(S, pid) {
     const f = Object.assign({}, e);
     for (const k of ['by', 'owner', 'from', 'to', 'id']) if (typeof f[k] === 'number') f[k] = m(f[k]);
     if (f.reg) f.reg = Object.assign({}, f.reg, { owner: m(f.reg.owner) });
+    if (f.type === 'relicHold' && typeof f.k === 'number') f.k = m(f.k);
     V.ev.push(f);
   }
   return V;
@@ -443,10 +479,12 @@ function onMsg(c, m) {
   if (m.t === 'pjoin') { const r = offers.find(x => x && x.code === m.code); if (!r || r.started) return sendTo(c, { t: 'err', msg: 'Cette carte vient de partir, choisissez-en une autre.' }); if (c.room === r) return; joinRoom(c, r); return; }
   if (m.t === 'teams') { const r = c.room; if (r && !r.pub && !r.started && r.clients[0] === c && [0, 2, 4].includes(m.n)) { r.teams = m.n; r.clients.forEach(x => { x.team = null; }); r.clients.forEach(x => { x.team = r.teams ? nextTeam(r, x) : 0; }); lobby(r); } return; }
   if (m.t === 'myteam') { const r = c.room; if (r && !r.pub && !r.started && r.teams) { c.team = ((c.team || 0) + 1) % r.teams; lobby(r); } return; }
+  if (m.t === 'mode') { const r = c.room; if (r && !r.pub && !r.started && r.clients[0] === c && ['classic', 'tide', 'relic'].includes(m.mode)) { r.mode = m.mode; lobby(r); } return; }
   if (m.t === 'map') { const r = c.room; if (r && !r.pub && !r.started && r.clients[0] === c && (m.map === 'random' || TC.MAPS[m.map])) { r.map = m.map; lobby(r); } return; }
   if (m.t === 'bots') { const r = c.room; if (r && !r.started && r.clients[0] === c) { r.bots = !!m.on; lobby(r); } return; }
   if (m.t === 'startgame') { const r = c.room; if (r && !r.started && r.clients[0] === c) startRoom(r); return; }
-  if (m.t === 'leave') { leave(c); return; }
+  if (m.t === 'leave') { leave(c, true); return; }
+  if (m.t === 'rejoin') { rejoin(c, m.code, String(m.key || '')); return; }
   const r = c.room; if (!r || !r.started || !r.G) return;
   const G = r.G, pid = c.pid, mp = id => M(id, pid);
   if (m.t === 'ready') { c.ready = true; if (process.env.DEBUG) console.log('ready', c.name); return; }
@@ -468,6 +506,8 @@ function onMsg(c, m) {
       case 'breakAlly': TC.breakAlly(G, pid, mp(a[0])); break;
       case 'answerAlly': TC.answerAlly(G, mp(a[0]), pid, !!a[1]); break;
       case 'setCiv': TC.setCiv(G, pid, a[0]); break;
+      case 'toggleGate': TC.toggleGate(G, pid, a[0] | 0); break;
+      case 'emote': TC.emote(G, pid, String(a[0])); break;
       case 'chooseSpawn': { const ok = TC.chooseSpawn(G, a[0], pid); if (process.env.DEBUG) console.log('spawn', pid, a[0], ok, G.phase, G.tiles[a[0]] && G.tiles[a[0]].type); break; }
     }
   } catch (e) { console.error('commande', m.f, e.message); }
