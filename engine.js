@@ -5,7 +5,7 @@ const CFG = {
   CYCLE: 10, START_TROOPS: 10, START_W: 5, START_S: 5, SPAWN_TIME: 15,
   MIN_CAPTURE: 5, CAPTURE_COST: 5, HEX_TIME: 3.0, NEUTRAL_CAPTURE: 2.5,
   BATTLE_BASE: 1.0, BATTLE_K: 0.07, BATTLE_RUSH: 15, MIN_BATTLE: 2.5, MIN_BATTLE_PROT: 7, DEMOLISH: 8, MAX_ORDERS: 5, MAX_ATTACKS: 3, TRAITOR_TIME: 90, TRAITOR_MALUS: 0.7,
-  MAX_LVL: 10, WIN_SHARE: 0.6, CRUSH_MAX: 5,
+  MAX_LVL: 10, WIN_SHARE: 0.6, CRUSH_MAX: 5, CRUSH_BIG: 30,
   SPAWN_DIST: 2, CAP_BASE: 10, CAP_WHEAT: 10, MIN_GARRISON: 0, // capacité d'armée = 10 + 10 par blé produit /10 s
   GOLEM_POW: 25, GOLEM_ATK: 6, GOLEM_POP: 5, GOLEM_STONE: 10, GOLEM_LVL: 10, // golem : 25 points de vie (défense) mais frappe comme 6
   GOLD_KILL: 0.15, // pièces d'or par soldat ennemi tué (au combat ou par une tour)
@@ -1007,9 +1007,11 @@ function battleStep(G, t, dt) {
     // chaque camp perd des points de vie selon la force de frappe de l'autre (golems solides, magiciens dévastateurs)
     const rush = 1 + Math.max(0, s.t - CFG.BATTLE_RUSH) / 6; // un combat qui s'éternise s'accélère
     const S2 = (CFG.BATTLE_BASE + CFG.BATTLE_K * Math.min(s.ap, d.D)) * crush(s.ap, d.D) * rush * dt;
+    // écrasement : une armée très supérieure balaie les défenseurs bien plus vite (renforts au compte-gouttes compris)
+    const ratio = s.ap / Math.max(0.5, d.D), S2d = ratio > 1 ? S2 / crush(s.ap, d.D) * Math.min(CFG.CRUSH_BIG, Math.max(1, Math.pow(ratio, 0.6))) : S2;
     const rA = rho(s.n, s.l, s.g, s.m), rD = rho(t.troops, t.lancers, t.golems, t.mages, d.guard);
     earn(G, t.owner, harmR(s, Math.min(S2 * rD, s.ap))); s.ap = regPow(s); // le défenseur gagne de l'or sur les assaillants tués
-    let hit = S2 * rA / d.mult;
+    let hit = S2d * rA / d.mult;
     if (d.guard > 0) { const a = Math.min(hit, d.guard); s.gd = (s.gd || 0) + a; hit -= a; }
     if (hit > 0) earn(G, s.by, harmT(t, hit));
   }
