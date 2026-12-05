@@ -82,9 +82,118 @@ function adminOk(req) {
 }
 
 /* ---------- serveur HTTP ---------- */
+/* ---------- copie du jeu sur un autre serveur (VPS) : installation et mises à jour automatiques ----------
+   protégé par DEPLOY_TOKEN ; le VPS vérifie chaque minute la version et se met à jour tout seul après chaque « publie » */
+let bundle = null;
+function getBundle() {
+  if (!bundle) {
+    const data = require('child_process').execSync('tar czf - server.js engine.js package.json public private', { cwd: __dirname, maxBuffer: 64 << 20 });
+    bundle = { data, ver: process.env.RENDER_GIT_COMMIT || crypto.createHash('sha1').update(data).digest('hex') };
+  }
+  return bundle;
+}
+function deployRoute(req, res, route) {
+  const tok = process.env.DEPLOY_TOKEN, k = new URL(req.url, 'http://x').searchParams.get('k') || '';
+  if (!tok || k.length !== tok.length || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(tok))) { res.writeHead(404); res.end(); return; }
+  const b = getBundle();
+  if (route === '/hx-deploy/version') { res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }); res.end(b.ver); return; }
+  if (route === '/hx-deploy/bundle.tgz') { res.writeHead(200, { 'Content-Type': 'application/gzip', 'Cache-Control': 'no-store' }); res.end(b.data); return; }
+  if (route === '/hx-deploy/install.sh') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(installScript(req, tok)); return; }
+  res.writeHead(404); res.end();
+}
+function installScript(req, tok) {
+  const src = 'https://' + (req.headers['x-forwarded-host'] || req.headers.host);
+  const dom = (new URL(req.url, 'http://x').searchParams.get('d') || 'hexaume.fr').replace(/[^a-z0-9.-]/gi, '');
+  const adm = (process.env.ADMIN_KEY || '').replace(/[^A-Za-z0-9]/g, '');
+  return `#!/bin/bash
+# Installation de Hexaume sur ce serveur : Node.js, Caddy (HTTPS automatique), service qui redémarre tout seul, mises à jour automatiques
+set -e
+export DEBIAN_FRONTEND=noninteractive
+SRC='${src}'; TOK='${tok}'; DOM='${dom}'
+echo "== Hexaume : installation pour $DOM =="
+apt-get update -qq
+apt-get install -y -qq curl ca-certificates xz-utils tar debian-keyring debian-archive-keyring apt-transport-https gnupg >/dev/null
+# Node.js 22 (binaire officiel)
+if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
+  V=$(curl -fsSL https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt | grep -o 'node-v[0-9.]*-linux-x64.tar.xz' | head -1)
+  curl -fsSL "https://nodejs.org/dist/latest-v22.x/$V" | tar -xJ -C /usr/local --strip-components=1
+fi
+echo "Node $(node -v)"
+# Caddy : sert le site en HTTPS (certificat automatique) et transmet au jeu
+if ! command -v caddy >/dev/null; then
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+  apt-get update -qq && apt-get install -y -qq caddy >/dev/null
+fi
+id hexaume >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d /opt/hexaume hexaume
+mkdir -p /opt/hexaume /var/lib/hexaume && chown hexaume /var/lib/hexaume
+cat > /usr/local/bin/hexaume-update <<EOS
+#!/bin/bash
+# met le jeu à jour si une nouvelle version a été publiée
+V=\\$(curl -fsS --max-time 60 "$SRC/hx-deploy/version?k=$TOK") || exit 0
+[ -n "\\$V" ] || exit 0
+[ "\\$V" = "\\$(cat /opt/hexaume/.version 2>/dev/null)" ] && exit 0
+T=\\$(mktemp -d)
+curl -fsS --max-time 120 "$SRC/hx-deploy/bundle.tgz?k=$TOK" | tar xz -C "\\$T" || { rm -rf "\\$T"; exit 0; }
+[ -f "\\$T/server.js" ] && [ -f "\\$T/public/index.html" ] || { rm -rf "\\$T"; exit 0; }
+cp -r "\\$T"/. /opt/hexaume/ && rm -rf "\\$T"
+echo "\\$V" > /opt/hexaume/.version
+systemctl restart hexaume
+echo "Hexaume mis à jour : \\$V"
+EOS
+chmod +x /usr/local/bin/hexaume-update
+cat > /etc/systemd/system/hexaume.service <<EOS
+[Unit]
+Description=Hexaume (jeu en ligne)
+After=network-online.target
+[Service]
+User=hexaume
+WorkingDirectory=/opt/hexaume
+Environment=PORT=3000
+Environment=STATS_FILE=/var/lib/hexaume/stats.json
+Environment=ADMIN_KEY=${adm}
+ExecStart=/usr/local/bin/node server.js
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+EOS
+cat > /etc/systemd/system/hexaume-update.service <<EOS
+[Unit]
+Description=Mise à jour de Hexaume
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hexaume-update
+EOS
+cat > /etc/systemd/system/hexaume-update.timer <<EOS
+[Unit]
+Description=Vérifie chaque minute s'il y a une nouvelle version de Hexaume
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+[Install]
+WantedBy=timers.target
+EOS
+cat > /etc/caddy/Caddyfile <<EOS
+$DOM, www.$DOM {
+  encode gzip
+  reverse_proxy 127.0.0.1:3000
+}
+EOS
+rm -f /opt/hexaume/.version
+/usr/local/bin/hexaume-update || true
+systemctl daemon-reload
+systemctl enable --now hexaume hexaume-update.timer >/dev/null
+systemctl restart caddy
+if command -v ufw >/dev/null && ufw status | grep -q active; then ufw allow 80,443/tcp >/dev/null; fi
+sleep 2
+curl -fsS http://127.0.0.1:3000/hx-health >/dev/null && echo "== Le jeu tourne. Site : https://$DOM (le certificat HTTPS arrive dès que le domaine pointe vers ce serveur) ==" || { echo "!! Le jeu ne répond pas :"; journalctl -u hexaume -n 20 --no-pager; }
+`;
+}
 const server = http.createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200); res.end('ok'); return; }
   const route = req.url.split('?')[0];
+  if (route.startsWith('/hx-deploy/')) { deployRoute(req, res, route); return; }
   if (route === '/hx-health') { res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' }); res.end('hexaume'); return; } // reconnaissance du vrai serveur de jeu
   if (route === '/admin' || route === '/admin/jeu') {
     if (!process.env.ADMIN_KEY) { res.writeHead(404); res.end('Introuvable'); return; }
