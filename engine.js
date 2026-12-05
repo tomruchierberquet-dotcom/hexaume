@@ -402,6 +402,7 @@ function createGame(o) {
   }
   if (o.allBots) G.players[0].name = names[o.bots] || 'Aurelia';
   for (const p of G.players) if (p.bot) p.civ = G.R() < 0.5 ? 'orcs' : 'chevaliers'; // les bots tirent leur civilisation au sort
+  for (const p of G.players) if (p.bot) { const k = PERS_KEYS[Math.floor(G.R() * PERS_KEYS.length)]; p.ai.pers = Object.assign({ key: k }, PERS[k]); p.ai.fav = {}; } // chaque bot a son caractère
   // mode équipes : alliances fixes entre coéquipiers (impossible de les rompre), victoire par équipe
   if (o.teams === 2 || o.teams === 4) {
     const T = o.teams, n = G.players.length, per = Math.ceil(n / T);
@@ -1357,7 +1358,7 @@ function step(G, dt) {
   for (const p of G.players) {
     if (!p.bot || !p.alive) continue;
     p.ai.next -= dt;
-    if (p.ai.next <= 0) { p.ai.next = G.diff.think * (0.75 + 0.5 * G.R()); botThink(G, p); }
+    if (p.ai.next <= 0) { p.ai.next = G.diff.think * persOf(p).think * (G.playT < 90 ? 0.7 : 1) * (0.75 + 0.5 * G.R()); botThink(G, p); }
     p.ai.ally -= dt;
     if (p.ai.ally <= 0) { p.ai.ally = 25 + G.R() * 35; botDiplomacy(G, p); }
   }
@@ -1380,6 +1381,17 @@ function dispatch(G, p, src, dst, need, keepN, rc, order) {
   }
   return sent;
 }
+// caractères des bots : rythme, agressivité, expansion, économie, défense, bâtiments préférés, goût pour monter un bâtiment très haut
+const PERS = {
+  conquerant: { think: 0.85, aggro: 0.55, expand: 1.8, econ: 0.75, keep: 0.7, ups: { barracks: 0.55, hq: 1.4, mill: 1.2 }, tall: 0.25 },
+  batisseur:  { think: 1.05, aggro: 1.6,  expand: 1.1, econ: 1.5,  keep: 1,   ups: { mill: 0.6, quarry: 0.6, hq: 0.6 }, tall: 0.55 },
+  defenseur:  { think: 1,    aggro: 1.35, expand: 1,   econ: 1.15, keep: 1.6, ups: { bastion: 0.45, tower: 0.45, hq: 0.8 }, tall: 0.4 },
+  explorateur:{ think: 0.9,  aggro: 1.1,  expand: 2.2, econ: 0.9,  keep: 0.8, ups: { quarry: 0.8, barracks: 0.8 }, tall: 0.2 },
+  mage:       { think: 1,    aggro: 1.2,  expand: 1.2, econ: 1.2,  keep: 1,   ups: { arcane: 0.35, mill: 0.8 }, tall: 0.45, spells: 2 },
+  equilibre:  { think: 1,    aggro: 1,    expand: 1.3, econ: 1,    keep: 1,   ups: {}, tall: 0.3 },
+};
+const PERS_KEYS = Object.keys(PERS);
+const persOf = p => p.ai.pers || PERS.equilibre;
 function botThink(G, p) {
   const D = G.diff, my = [];
   for (const t of G.tiles) if (t.owner === p.id) my.push(t);
@@ -1392,22 +1404,23 @@ function botThink(G, p) {
   let threat = 0;
   for (const u of G.tiles) if (u.owner >= 0 && u.owner !== p.id && !allied(G, p.id, u.owner) && hexDist(u, ctx.hq) <= 3) threat += power(u);
   for (const r of G.regs) if (r.owner !== p.id && hexDist(G.tiles[r.path[r.path.length - 1]], ctx.hq) <= 1) threat += regPow(r);
-  const base = G.playT < 30 ? 0 : Math.min(10, 4 + Math.floor(G.playT / 90));
+  const base = G.playT < 150 ? 0 : Math.min(10, 2 + Math.floor(G.playT / 120)); // début de partie : le QG ne garde presque rien, tout sert à conquérir
   ctx.hqKeep = Math.max(base, Math.ceil(threat * 1.1 / FX.hqDef(ctx.hq.b.lvl)) + 1);
   const MIN = CFG.MIN_GARRISON;
-  ctx.keep = t => Math.max(MIN, t === ctx.hq ? ctx.hqKeep : (t.b && t.b.t === 'bastion' ? Math.floor(t.troops * D.keep) : 0));
-  if (G.R() < D.econ) botEconomy(G, p, ctx);
+  const PR = persOf(p);
+  ctx.keep = t => Math.max(MIN, t === ctx.hq ? ctx.hqKeep : (t.b && t.b.t === 'bastion' ? Math.floor(t.troops * Math.min(0.9, D.keep * PR.keep)) : 0));
+  if (G.R() < Math.min(1, D.econ * PR.econ)) botEconomy(G, p, ctx);
   botDefend(G, p, ctx);
   botFocus(G, p, ctx);
   ctx.full = G.playT > 60 && ctx.e.pop > ctx.e.cap * 0.85;
-  if (G.playT > D.aggro || ctx.full) { botAttack(G, p, ctx); if (ctx.full) botAttack(G, p, ctx); }
+  if (G.playT > D.aggro * PR.aggro || ctx.full) { botAttack(G, p, ctx); if (ctx.full) botAttack(G, p, ctx); }
   botExpand(G, p, ctx);
   botConsolidate(G, p, ctx);
   botSpells(G, p, ctx);
 }
 // sorts des bots : plasma sur un bâtiment de front, foudre sur la plus grosse armée voisine, terre brûlée devant une attaque
 function botSpells(G, p, ctx) {
-  const L = spellLevel(G, p.id); if (!L || G.R() > (G.diff.spells || 0.5)) return;
+  const L = spellLevel(G, p.id); if (!L || G.R() > (G.diff.spells || 0.5) * (persOf(p).spells || 1)) return;
   for (const t of ctx.my) if (t.b && t.b.t === 'arcane' && canBuyMage(G, p.id, t.id) && G.R() < 0.5) buyMage(G, p.id, t.id);
   for (const sp of ['atomic', 'plasma', 'bolt', 'shield', 'burn']) if (p.potions[sp] < 1 && canBuyPotion(G, p.id, sp)) { buyPotion(G, p.id, sp); break; }
   const foe = u => u.owner >= 0 && u.owner !== p.id && !allied(G, p.id, u.owner);
@@ -1503,7 +1516,13 @@ function botEconomy(G, p, ctx) {
     if (!upgradable(t)) continue;
     const c = upCost(t.b.t, t.b.lvl);
     const wgt = { hq: 0.7, quarry: 0.8, mill: netW < 15 ? 0.6 : 1.2, barracks: netW > 15 ? 1 : 2.5, bastion: ctx.enemyAdj.has(t.id) ? 1.1 : 3, tower: ctx.enemyAdj.has(t.id) ? 1.2 : 2.5, arcane: 1.6 }[t.b.t] || 2;
-    ups.push({ t, sc: (c.w + c.s) * wgt });
+    const pw = persOf(p).ups[t.b.t] || 1, fav = p.ai.fav && p.ai.fav[t.b.t] === t.id ? 0.45 : 1;
+    ups.push({ t, sc: (c.w + c.s) * wgt * pw * fav * (0.65 + 0.7 * G.R()) });
+  }
+  // certains bots montent un bâtiment favori très haut au lieu de tout faire progresser au même rythme
+  if (ups.length && G.R() < persOf(p).tall) {
+    const best = ups.slice().sort((a, b) => (b.t.b.lvl - a.t.b.lvl) || (a.sc - b.sc)).find(u => (persOf(p).ups[u.t.b.t] || 1) < 1 || u.t.b.t === 'barracks' || u.t.b.t === 'hq');
+    if (best) { p.ai.fav[best.t.b.t] = best.t.id; best.sc *= 0.2; }
   }
   ups.sort((a, b) => a.sc - b.sc);
   for (const u of ups) { if (acts >= 3) break; if (upgrade(G, p.id, u.t.id)) acts++; }
@@ -1531,25 +1550,49 @@ function botDiplomacy(G, p) {
   proposeAlly(G, p.id, o.id);
 }
 function botExpand(G, p, ctx) {
+  // conquête des tuiles libres : plusieurs envois par réflexion (surtout au début), y compris depuis le QG
   let sends = 0;
+  const lim = Math.max(1, Math.round((G.diff.sends + (G.playT < 150 ? 2 : 0)) * persOf(p).expand));
   const srcs = ctx.my.filter(t => t.troops >= CFG.MIN_GARRISON + 5).sort((a, b) => b.troops - a.troops);
   for (const s of srcs) {
-    if (sends >= G.diff.sends) break;
-    if (s.troops - ctx.keep(s) < 5) continue;
-    const rc = reach(G, s);
-    let best = -1, bs = -1e9;
-    for (const j of rc.targets) {
-      const u = G.tiles[j];
-      if (u.owner !== -1 || u.siege || ctx.targeted.has(j)) continue;
-      const val = (u.type === 'ble' ? 3 : u.type === 'pierre' ? 3.3 : 1.2) + (u.b ? 2 : 0) + G.R() * 0.8;
-      const sc = val - rc.dist.get(j) * 0.9;
-      if (sc > bs) { bs = sc; best = j; }
+    if (sends >= lim) break;
+    let rc = null;
+    while (sends < lim && s.troops - ctx.keep(s) >= 5) {
+      rc = rc || reach(G, s);
+      let best = -1, bs = -1e9;
+      for (const j of rc.targets) {
+        const u = G.tiles[j];
+        if (u.owner !== -1 || u.siege || ctx.targeted.has(j)) continue;
+        const val = (u.type === 'ble' ? 3 : u.type === 'pierre' ? 3.3 : 1.2) + (u.b ? 2 : 0) + G.R() * 0.8;
+        const sc = val - rc.dist.get(j) * 0.9;
+        if (sc > bs) { bs = sc; best = j; }
+      }
+      if (best < 0) break;
+      let n = s.troops - ctx.keep(s) >= CFG.CAPTURE_COST + CFG.MIN_GARRISON ? CFG.CAPTURE_COST + CFG.MIN_GARRISON : CFG.MIN_CAPTURE;
+      n += towerThreat(G, p.id, G.tiles[best]); // marge contre les tours ennemies à portée
+      if (n > s.troops - ctx.keep(s) && n > CFG.CAPTURE_COST) break;
+      if (!send(G, p.id, s.id, best, n, rc)) break;
+      ctx.targeted.add(best); sends++;
     }
-    if (best < 0) continue;
-    let n = s.troops - ctx.keep(s) >= CFG.CAPTURE_COST + CFG.MIN_GARRISON ? CFG.CAPTURE_COST + CFG.MIN_GARRISON : CFG.MIN_CAPTURE;
-    n += towerThreat(G, p.id, G.tiles[best]); // marge contre les tours ennemies à portée
-    if (n > s.troops - ctx.keep(s) && n > CFG.CAPTURE_COST) continue;
-    if (send(G, p.id, s.id, best, n, rc)) { ctx.targeted.add(best); sends++; }
+  }
+  // petites garnisons éparpillées : plusieurs tuiles voisines attaquent ensemble la même tuile libre
+  if (sends >= lim) return;
+  const seen = new Set(), cands = [];
+  for (const t of ctx.my) for (const j of t.nb) {
+    const u = G.tiles[j];
+    if (seen.has(j) || u.owner !== -1 || u.type === 'eau' || u.siege || ctx.targeted.has(j)) continue;
+    seen.add(j);
+    const from = u.nb.map(k => G.tiles[k]).filter(v => v.owner === p.id && !v.siege && v.troops - ctx.keep(v) >= 1);
+    const tot = from.reduce((a, v) => a + Math.floor(v.troops - ctx.keep(v)), 0);
+    if (tot >= CFG.CAPTURE_COST + 1 + towerThreat(G, p.id, u)) cands.push({ u, from, tot, val: (u.type === 'ble' ? 3 : u.type === 'pierre' ? 3.3 : 1.2) + G.R() });
+  }
+  cands.sort((a, b) => b.val - a.val);
+  for (const c of cands) {
+    if (sends >= lim) break;
+    if (c.from.some(v => v.troops - ctx.keep(v) < 1)) continue; // déjà vidées par un autre envoi
+    const order = newOrder(G); let ok = 0;
+    for (const v of c.from) { const n = Math.floor(v.troops - ctx.keep(v)); if (n >= 1 && send(G, p.id, v.id, c.u.id, n, null, 0, order)) ok++; }
+    if (ok) { ctx.targeted.add(c.u.id); sends++; }
   }
 }
 function botDefend(G, p, ctx) {
@@ -1663,7 +1706,7 @@ function botConsolidate(G, p, ctx) {
   }
 }
 
-return { badName, CIVS, setCiv, ARMY_TIERS, armyAtk, MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
+return { arrive, badName, CIVS, setCiv, ARMY_TIERS, armyAtk, MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
   reach, send, defense, zoneBastion, econ, build, canBuild, canPlace, upgrade, canUpgrade, upgradable, upCost, afford, botThink,
   terrainName, BIOME, seaLinked, allied, isTraitor, proposeAlly, answerAlly, breakAlly, setRally, activeOrders, activeAttacks, canOrder, newOrder, isCoast };
 })();

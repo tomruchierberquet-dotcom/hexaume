@@ -363,6 +363,7 @@ function startRoom(r) {
   const teams = r.teams === 2 || r.teams === 4 ? r.teams : 0, tOf = teams ? teamOf(r, names.length, nb) : null;
   r.G = TC.createGame({ radius: 10, map, bots: nb, diff: 'facile', humans: names, seed: seed2, teams, teamOf: tOf });
   r.G.spawnLeft = 20;
+  if (process.env.HX_RICH) for (let i = 0; i < names.length; i++) { r.G.players[i].w = 500; r.G.players[i].s = 500; } // tests uniquement
   r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.ack = 0; c.orders = new Map(); sendTo(c, { t: 'start', seed: seed2, radius: 10, map, teams, teamOf: tOf ? mapArr(tOf, i) : null, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
   r.last = new Map(); r.wallsSig = '';
   broadcast(r, true);
