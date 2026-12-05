@@ -33,7 +33,7 @@ async function loadStats() {
       store = 'base de données'; return;
     } catch (e) { console.error('base indisponible :', e.message); db = null; }
   }
-  try { stats = Object.assign(stats, JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'))); } catch (e) {}
+  for (const f of [STATS_FILE, STATS_FILE + '.tmp']) { try { stats = Object.assign(stats, JSON.parse(fs.readFileSync(f, 'utf8'))); break; } catch (e) {} }
 }
 /* joueurs différents : identifiant anonyme tiré au hasard par chaque appareil */
 const parisHour = () => +new Date().toLocaleString('en-GB', { timeZone: 'Europe/Paris', hour: '2-digit', hour12: false }) % 24;
@@ -66,7 +66,8 @@ async function saveStats() {
     try { await db.query('INSERT INTO hexaume_stats (id, data, updated) VALUES (1, $1, now()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated = now()', [json]); return; }
     catch (e) { console.error('sauvegarde base :', e.message); }
   }
-  fs.writeFile(STATS_FILE, json, () => {});
+  // écriture sûre : fichier temporaire puis renommage (un arrêt pendant l'écriture ne peut plus vider les statistiques)
+  try { fs.writeFileSync(STATS_FILE + '.tmp', json); fs.renameSync(STATS_FILE + '.tmp', STATS_FILE); } catch (e) { console.error('sauvegarde des stats :', e.message); }
 }
 const today = () => (stats.daily[day()] = stats.daily[day()] || { visits: 0, visitors: 0, games: 0, players: 0 });
 function countVisit(req) {
