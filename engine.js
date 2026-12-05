@@ -824,7 +824,7 @@ function send(G, pid, srcId, dstId, n, rc, g, order, gift) {
   if (n < 1 && g === 0) return false;
   const d = G.tiles[dstId];
   if (!d || (allied(G, pid, d.owner) && !gift)) return false;
-  if (d.owner < 0 && n < CFG.CAPTURE_COST && g === 0 && order == null) return false; // une attaque groupée peut cumuler
+  // moins de 5 soldats contre une tuile libre : l'attaque part quand même, et la milice neutre les tue
   if (!canOrder(G, pid, order, d.owner !== pid && !allied(G, pid, d.owner))) return false;
   return launch(G, pid, s, dstId, n, rc || reach(G, s, gift), false, g, order == null ? newOrder(G) : order);
 }
