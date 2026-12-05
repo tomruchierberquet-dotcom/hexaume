@@ -100,7 +100,9 @@ const server = http.createServer((req, res) => {
   fs.readFile(INDEX, (err, data) => {
     if (err) { res.writeHead(500); res.end('index.html manquant'); return; }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
-    res.end(data);
+    // les cartes proposées arrivent avec la page : le menu s'affiche d'un coup
+    let list = []; try { list = offers.every(Boolean) ? offerList() : []; } catch (e) {}
+    res.end(data.toString().replace('</head>', '<script>window.__HXO=' + JSON.stringify(list).replace(/</g, '\\u003c') + '</script></head>'));
   });
 });
 
@@ -146,7 +148,7 @@ const sendTo = (c, m) => frame(c, Buffer.from(JSON.stringify(m)), 1);
 /* ---------- salons ---------- */
 const rooms = new Map();
 function newCode() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; let s; do { s = ''; for (let i = 0; i < 4; i++) s += A[Math.floor(Math.random() * A.length)]; } while (rooms.has(s)); return s; }
-function makeRoom(pub, bots, map, teams) { const r = { code: newCode(), pub, bots, map: map || 'random', teams: teams || 0, seed: Math.floor(Math.random() * 1e9), clients: [], G: null, started: false, timer: null, tick: 0, last: new Map(), wallsSig: '', autoAt: pub ? Date.now() + OFFER_TIME : 0 }; rooms.set(r.code, r); return r; }
+function makeRoom(pub, bots, map, teams) { const r = { code: newCode(), pub, bots, fake: pub ? Math.floor(Math.random() * 3) : 0, humAt: 0, map: map || 'random', teams: teams || 0, seed: Math.floor(Math.random() * 1e9), clients: [], G: null, started: false, timer: null, tick: 0, last: new Map(), wallsSig: '', autoAt: pub ? Date.now() + OFFER_TIME : 0 }; rooms.set(r.code, r); return r; }
 
 /* ---------- parties publiques : toujours 3 cartes proposées, renouvelées toutes les 15 s ----------
    0 : carte aléatoire, chacun pour soi ; 1 : carte personnalisée, chacun pour soi ; 2 : en équipes (2 ou 4), carte aléatoire ou personnalisée */
@@ -160,7 +162,7 @@ function freshOffer(i) {
   else if (i === 1) offers[i] = makeRoom(true, true, pick(keys));
   else offers[i] = makeRoom(true, true, Math.random() < 0.4 ? 'random' : pick(keys), Math.random() < 0.5 ? 2 : 4);
 }
-function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, teams: r.teams, n: r.clients.length, max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)) })); }
+function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, teams: r.teams, n: Math.min(MAX_PLAYERS, r.clients.length + r.fake), max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)) })); }
 function pushOffers() {
   const list = offerList();
   const send = c => sendTo(c, { t: 'offers', list, mine: c.room && c.room.pub && !c.room.started ? c.room.code : null });
@@ -171,6 +173,12 @@ function offersTick() {
   for (let i = 0; i < offers.length; i++) {
     const r = offers[i];
     if (!r || r.started) { freshOffer(i); continue; }
+    // joueurs « fantômes » : le compteur monte tout seul (ce seront des bots), les vrais joueurs gardent toujours la priorité
+    if (r.clients.length + r.fake < MAX_PLAYERS && Math.random() < 0.32) r.fake++;
+    if (r.clients.length + r.fake >= MAX_PLAYERS) {
+      if (!r.clients.length) { rooms.delete(r.code); freshOffer(i); continue; } // plein sans vrai joueur : nouvelle carte
+      if (Date.now() >= r.humAt + 3000) { startRoom(r); freshOffer(i); continue; }
+    }
     if (Date.now() >= r.autoAt) {
       if (r.clients.length) startRoom(r); else rooms.delete(r.code); // personne : nouvelle carte ; sinon la partie démarre avec des bots
       freshOffer(i);
@@ -185,7 +193,7 @@ function lobby(r) {
 function joinRoom(c, r) {
   if (r.started) return sendTo(c, { t: 'err', msg: 'La partie a déjà commencé.' });
   if (r.clients.length >= MAX_PLAYERS) return sendTo(c, { t: 'err', msg: 'Salon complet.' });
-  leave(c); lobbyless.delete(c); c.room = r; r.clients.push(c); c.team = r.teams ? nextTeam(r, c) : 0; lobby(r);
+  leave(c); lobbyless.delete(c); c.room = r; r.clients.push(c); if (r.pub) { r.fake = Math.min(r.fake, MAX_PLAYERS - r.clients.length); r.humAt = Date.now(); } c.team = r.teams ? nextTeam(r, c) : 0; lobby(r);
   if (r.pub) { r.autoAt = Math.max(r.autoAt, Date.now() + 5000); if (r.clients.length >= MAX_PLAYERS) { startRoom(r); offersTick(); } else pushOffers(); }
 }
 // équipe proposée à l'arrivée : la moins remplie
