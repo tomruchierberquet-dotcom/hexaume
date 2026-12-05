@@ -71,7 +71,19 @@ const TEAM_COLORS = { 2: [['#3b82f6', '#1d4ed8', '#7fb2fb', '#1e3a8a'], ['#ef444
   4: [['#3b82f6', '#1e3a8a'], ['#ef4444', '#991b1b'], ['#10b981', '#065f46'], ['#facc15', '#a16207']] };
 const TEAM_NAMES = ['Bleus', 'Rouges', 'Verts', 'Jaunes'];
 const TEAM_NAMES2 = ['Bleus', 'Rouges'];
+// pseudos interdits : insultes racistes et références nazies (contournements courants : accents, chiffres, symboles, lettres doublées)
+const BAD_NAME = ['nigg', 'niga', 'nigga', 'negro', 'negre', 'negresse', 'bougnoul', 'bougnoule', 'bicot', 'youpin', 'youtre', 'chinetoque', 'chintok', 'niakoue', 'bamboula', 'macaque', 'sousrace', 'kike', 'chink', 'wetback', 'beaner', 'hitler', 'nazi', 'siegheil', 'heilhit', 'whitepower', 'whitepride', 'kkk', 'kukluxklan', 'shoah', 'holocaust', 'gaschamb', 'chambreagaz', 'auschwitz', 'salenoir', 'salearabe', 'salejuif', 'salebeur', 'salerebeu', 'salechinois', 'saleblanc', 'saleportugais', 'salemusulman', 'saleroumain', 'salegitan', 'mortauxjuifs', 'mortauxarabes', 'mortauxnoirs'];
+function badName(n) {
+  if (/1\s*4\s*[^a-z0-9]?\s*8\s*8/i.test(n)) return true;
+  let s = String(n).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  s = s.replace(/[0@4]/g, m => ({ '0': 'o', '@': 'a', '4': 'a' })[m]).replace(/[1!|]/g, 'i').replace(/3/g, 'e').replace(/[5$]/g, 's').replace(/7/g, 't').replace(/9/g, 'g');
+  s = s.replace(/[^a-z]/g, '');
+  const t = s.replace(/(.)\1+/g, '$1');
+  return BAD_NAME.some(w => { const c = w.replace(/(.)\1+/g, '$1'); return s.includes(w) || (c.length >= 4 && t.includes(c)); });
+}
 const BOT_NAMES = ['Valdoria', 'Kessarie', 'Morvane', 'Ostrelie', 'Brisemont', 'Calderra', 'Nordheim', 'Sylvanor', 'Aurelia'];
+// pseudos façon vrais joueurs : la moitié des bots en prend un
+const PLAYER_NAMES = ['lucas75', 'Nathan', 'DarkNinja', 'mathis2009', 'Kenzo', 'leab', 'TomLeRoi', 'enzo13', 'Chloé', 'rayan93', 'Jules', 'MaxouGamer', 'Inès', 'NoahFR', 'yanis', 'Paulo', 'sarahd', 'HugoLyon', 'kevin59', 'Ethan', 'mehdi92', 'LouLou', 'theomrt', 'Gabin', 'zoe31', 'BigBoss', 'adam', 'Nono', 'LouisBzh', 'Camille'];
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -380,7 +392,9 @@ function createGame(o) {
   const hn = o.humans && o.humans.length ? o.humans : [o.name || 'Vous'];
   hn.forEach((nm, i) => G.players.push(mkPlayer(i, nm, i === 0 && o.color ? o.color : cols[i], !!o.allBots)));
   const palette = cols.slice(hn.length);
-  const names = shuffle(BOT_NAMES.slice(), R);
+  const kn = shuffle(BOT_NAMES.slice(), R), pn = shuffle(PLAYER_NAMES.slice(), R), names = [];
+  for (let i = 0; i < kn.length; i++) names.push(kn[i], pn[i]); // un royaume sur deux, un pseudo sur deux
+  const nb = (o.bots || 0) + (o.allBots ? 1 : 0), head = shuffle(names.slice(0, nb), R); names.splice(0, nb, ...head); // moitié-moitié, ordre mélangé
   for (let i = 0; i < o.bots; i++) {
     const p = mkPlayer(hn.length + i, names[i], palette[i % palette.length], true);
     p.spawnAt = 1 + R() * 11;
@@ -1649,7 +1663,7 @@ function botConsolidate(G, p, ctx) {
   }
 }
 
-return { CIVS, setCiv, ARMY_TIERS, armyAtk, MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
+return { badName, CIVS, setCiv, ARMY_TIERS, armyAtk, MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
   reach, send, defense, zoneBastion, econ, build, canBuild, canPlace, upgrade, canUpgrade, upgradable, upCost, afford, botThink,
   terrainName, BIOME, seaLinked, allied, isTraitor, proposeAlly, answerAlly, breakAlly, setRally, activeOrders, activeAttacks, canOrder, newOrder, isCoast };
 })();

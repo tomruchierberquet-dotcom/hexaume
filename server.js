@@ -271,7 +271,7 @@ function freshOffer(i) {
   else if (i === 1) offers[i] = makeRoom(true, true, pick(keys));
   else offers[i] = makeRoom(true, true, Math.random() < 0.4 ? 'random' : pick(keys), Math.random() < 0.5 ? 2 : 4);
 }
-function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, teams: r.teams, n: Math.min(MAX_PLAYERS, r.clients.length + r.fake), max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)) })); }
+function offerList() { return offers.map(r => ({ code: r.code, map: r.map, seed: r.seed, teams: r.teams, n: Math.min(MAX_PLAYERS, r.clients.length + r.fake), max: MAX_PLAYERS, in: Math.max(0, Math.ceil((r.autoAt - Date.now()) / 1000)), ms: Math.max(0, r.autoAt - Date.now()) })); }
 function pushOffers() {
   const list = offerList();
   const send = c => sendTo(c, { t: 'offers', list, mine: c.room && c.room.pub && !c.room.started ? c.room.code : null });
@@ -346,7 +346,6 @@ const M = (id, pid) => id === pid ? 0 : id === 0 ? pid : id; // vue de chaque jo
 
 function tickRoom(r) {
   const G = r.G;
-  if (G.phase === 'spawn' && r.clients.length && r.clients.every(c => c.ready && G.players[c.pid].spawn >= 0)) G.spawnLeft = Math.min(G.spawnLeft, 0);
   TC.step(G, TICK);
   if (G.winner >= 0 && r.rec && !r.rec.winner) { r.rec.winner = G.players[G.winner].name; r.rec.dur = G.playT; }
   r.events = (r.events || []).concat(G.events.splice(0));
@@ -404,7 +403,7 @@ function broadcast(r, full) {
 
 /* ---------- messages des joueurs ---------- */
 function onMsg(c, m) {
-  if (m.t === 'hello') { c.name = String(m.name || 'Joueur').slice(0, 14) || 'Joueur'; return; }
+  if (m.t === 'hello') { c.name = String(m.name || 'Joueur').slice(0, 14) || 'Joueur'; if (TC.badName(c.name)) c.name = 'Joueur'; return; } // pseudos racistes refusés
   if (m.t === 'create') { const r = makeRoom(false, !!m.bots); joinRoom(c, r); return; }
   if (m.t === 'join') { const r = rooms.get(String(m.code || '').toUpperCase().trim()); if (!r || r.pub) return sendTo(c, { t: 'err', msg: 'Aucun salon avec ce code.' }); joinRoom(c, r); return; }
   if (m.t === 'offers') { sendTo(c, { t: 'offers', list: offerList(), mine: null }); return; }
