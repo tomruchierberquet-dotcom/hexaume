@@ -270,7 +270,7 @@ function readFrames(c) {
     c.buf = b.subarray(off + len);
     if (op === 8) { c.socket.end(); return; }
     if (op === 9) { frame(c, data, 10); continue; }
-    if (op === 1) { let m; try { m = JSON.parse(data.toString('utf8')); } catch (e) { continue; } onMsg(c, m); }
+    if (op === 1) { let m; try { m = JSON.parse(data.toString('utf8')); } catch (e) { continue; } if (process.env.HX_LAG) setTimeout(() => onMsg(c, m), +process.env.HX_LAG); else onMsg(c, m); }
   }
 }
 function frame(c, data, op) {
@@ -362,7 +362,7 @@ function startRoom(r) {
   const teams = r.teams === 2 || r.teams === 4 ? r.teams : 0, tOf = teams ? teamOf(r, names.length, nb) : null;
   r.G = TC.createGame({ radius: 10, map, bots: nb, diff: 'facile', humans: names, seed: seed2, teams, teamOf: tOf });
   r.G.spawnLeft = 20;
-  r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.orders = new Map(); sendTo(c, { t: 'start', seed: seed2, radius: 10, map, teams, teamOf: tOf ? mapArr(tOf, i) : null, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
+  r.clients.forEach((c, i) => { c.pid = i; c.ready = false; c.ack = 0; c.orders = new Map(); sendTo(c, { t: 'start', seed: seed2, radius: 10, map, teams, teamOf: tOf ? mapArr(tOf, i) : null, humans: names.length, bots: nb, you: i, names: mapArr(names, i) }); });
   r.last = new Map(); r.wallsSig = '';
   broadcast(r, true);
   r.timer = setInterval(() => tickRoom(r), TICK * 1000);
@@ -429,7 +429,7 @@ function view(S, pid) {
 }
 function broadcast(r, full) {
   const S = snapshot(r, full);
-  for (const c of r.clients) sendTo(c, Object.assign({ t: 'st', full }, view(S, c.pid)));
+  for (const c of r.clients) sendTo(c, Object.assign({ t: 'st', full, ack: c.ack || 0 }, view(S, c.pid)));
 }
 
 /* ---------- messages des joueurs ---------- */
@@ -469,6 +469,7 @@ function onMsg(c, m) {
       case 'chooseSpawn': { const ok = TC.chooseSpawn(G, a[0], pid); if (process.env.DEBUG) console.log('spawn', pid, a[0], ok, G.phase, G.tiles[a[0]] && G.tiles[a[0]].type); break; }
     }
   } catch (e) { console.error('commande', m.f, e.message); }
+  if (m.q > (c.ack || 0)) c.ack = m.q | 0; // l'ordre est traité : le client peut arrêter de le rejouer
 }
 
 // parties rapides : départ automatique après 20 s
