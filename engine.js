@@ -511,12 +511,8 @@ function proposeAlly(G, from, to) {
   const A = G.players[from], B = G.players[to];
   if (!A || !B || !A.alive || !B.alive || from === to || allied(G, from, to)) return false;
   if (G.props.some(p => p.from === from && p.to === to)) return false;
-  if (B.bot) {
-    if (botAccepts(G, B, from)) makeAlly(G, from, to);
-    else noteTo(G, from, `${B.name} refuse votre alliance`, 'warn');
-    return true;
-  }
-  G.props.push({ from, to, t: G.t });
+  // un bot prend le temps de réfléchir (4 à 18 s) avant de répondre, comme un vrai joueur
+  G.props.push(B.bot ? { from, to, t: G.t, at: G.t + 4 + G.R() * 14 } : { from, to, t: G.t });
   emit(G, { type: 'proposal', from, to });
   return true;
 }
@@ -525,6 +521,7 @@ function answerAlly(G, from, to, yes) {
   if (i < 0) return false;
   G.props.splice(i, 1);
   if (yes && G.players[from].alive) makeAlly(G, from, to);
+  else if (!yes) noteTo(G, from, `${G.players[to].name} refuse votre alliance`, 'warn');
   return true;
 }
 function breakAlly(G, a, b) {
@@ -1364,6 +1361,12 @@ function step(G, dt) {
     if (p.ai.next <= 0) { p.ai.next = G.diff.think * persOf(p).think * (G.playT < 90 ? 0.7 : 1) * (0.75 + 0.5 * G.R()); botThink(G, p); }
     p.ai.ally -= dt;
     if (p.ai.ally <= 0) { p.ai.ally = 25 + G.R() * 35; botDiplomacy(G, p); }
+  }
+  // réponses des bots aux propositions d'alliance, une fois le délai de réflexion écoulé
+  for (const pr of G.props.slice()) if (pr.at != null && G.t >= pr.at) {
+    const B = G.players[pr.to];
+    if (!B || !B.alive || !G.players[pr.from].alive) { G.props.splice(G.props.indexOf(pr), 1); continue; }
+    if (botAccepts(G, B, pr.from)) makeAlly(G, pr.from, pr.to); else answerAlly(G, pr.from, pr.to, false);
   }
   G.winCheck -= dt;
   if (G.winCheck <= 0) { G.winCheck = 0.5; cutOff(G); computeWalls(G); checkEnd(G); }
