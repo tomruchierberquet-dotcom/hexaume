@@ -47,6 +47,7 @@ const FX = {
   bastionDef: L => 1.35 + 0.045 * (L - 1), // niv. 10 : ×1,75
   bastionZone: L => L >= 7 ? 2 : 1,
   bastionGuard: L => 6 + 1.5 * (L - 1), // garnison fixe : 6 → 19
+  wallGuard: L => Math.round(3 + 1.1 * (L - 1)), // garde des remparts sur chaque tuile protégée par une muraille : 3 → 13
   wallDef: L => 1.15 + 0.02 * (L - 1) + (L >= 5 ? 0.07 : 0) + (L >= 10 ? 0.1 : 0), // paliers aux niveaux 5 et 10
   // tour : archers (1-4), canon (5-9), mage (10) ; tire sur les ennemis en marche ou à l'assaut dans sa portée
   // caserne : des soldats du niveau 1 au niveau 9, plus nombreux à chaque niveau ; uniquement des golems au niveau 10
@@ -879,7 +880,9 @@ function defense(G, t) {
   if (t.owner >= 0 && isTraitor(G, t.owner)) mult *= CFG.TRAITOR_MALUS;
   // garnison fixe du bastion : défend même vide, se reconstitue après chaque assaut
   // une tuile sans défenseur compte toujours 1 soldat fictif (il faut le vaincre)
-  const base = t.owner >= 0 ? (t.b && t.b.t === 'bastion' && !t.b.con ? FX.bastionGuard(t.b.lvl) : power(t) > 0 ? 0 : 1) : 0;
+  // tuile derrière une muraille (sans bastion) : garde des remparts, d'autant plus forte que la muraille est haute
+  const wallG = wl && t.owner === wl.o ? FX.wallGuard(wl.l) : 0;
+  const base = t.owner >= 0 ? (t.b && t.b.t === 'bastion' && !t.b.con ? FX.bastionGuard(t.b.lvl) : Math.max(wallG, power(t) > 0 ? 0 : 1)) : 0;
   const guard = Math.max(0, base - (t.siege ? t.siege.gd || 0 : 0));
   const g = power(t);
   return { g, guard, mult, src, zone: z ? z.id : -1, D: (g + guard) * mult, eff: mult };
