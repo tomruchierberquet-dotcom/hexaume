@@ -14,7 +14,7 @@ const MAX_PLAYERS = 8, TICK = 0.05, SEND_EVERY = 4; // 20 pas/s, état envoyé 5
 /* ---------- statistiques d'utilisation (page /admin, protégée par ADMIN_KEY) ---------- */
 const STATS_FILE = process.env.STATS_FILE || path.join(__dirname, 'stats.json');
 const day = () => new Date().toISOString().slice(0, 10);
-let stats = { since: Date.now(), visits: 0, games: 0, players: 0, peakOnline: 0, daily: {}, recent: [], visitors: {} };
+let stats = { since: Date.now(), visits: 0, games: 0, players: 0, peakOnline: 0, daily: {}, recent: [], visitors: {}, users: {}, todayUsers: { d: '', u: {} }, hours: new Array(24).fill(0), maps: {}, civs: {}, modes: {}, solo: 0, wins: 0, ends: 0, playT: 0 };
 /* sauvegarde : base Postgres si DATABASE_URL est défini (garde l'historique), sinon fichier local */
 let db = null, store = 'fichier local';
 if (process.env.DATABASE_URL) {
@@ -34,6 +34,30 @@ async function loadStats() {
     } catch (e) { console.error('base indisponible :', e.message); db = null; }
   }
   try { stats = Object.assign(stats, JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'))); } catch (e) {}
+}
+/* joueurs différents : identifiant anonyme tiré au hasard par chaque appareil */
+const parisHour = () => +new Date().toLocaleString('en-GB', { timeZone: 'Europe/Paris', hour: '2-digit', hour12: false }) % 24;
+function touch(uid, name, played) {
+  uid = String(uid || '').replace(/[^a-z0-9]/gi, '').slice(0, 24); if (uid.length < 6) return null;
+  const d = day(), D = today(); let u = stats.users[uid];
+  if (!u) { u = stats.users[uid] = { n: '', f: Date.now(), l: 0, g: 0, s: 0, o: 0, w: 0, p: 0, d: 0, ld: '' }; D.nu = (D.nu || 0) + 1; }
+  if (name && !TC.badName(name)) u.n = String(name).slice(0, 14);
+  u.l = Date.now();
+  if (stats.todayUsers.d !== d) stats.todayUsers = { d, u: {} };
+  if (played) { u.g++; if (!stats.todayUsers.u[uid]) { stats.todayUsers.u[uid] = 1; D.active = (D.active || 0) + 1; } if (u.ld !== d) { u.ld = d; u.d++; } }
+  return u;
+}
+function onEvent(m) {
+  if (!m || typeof m !== 'object') return;
+  if (m.t === 'open') { touch(m.uid, m.name, false); return; }
+  if (m.t === 'solo') { const u = touch(m.uid, m.name, true); if (!u) return; u.s++; stats.solo++; today().solo = (today().solo || 0) + 1; stats.hours[parisHour()]++; stats.modes.solo = (stats.modes.solo || 0) + 1; stats.maps['Aléatoire'] = (stats.maps['Aléatoire'] || 0) + 1;
+    stats.recent.unshift({ at: Date.now(), humans: [u.n || 'Joueur'], bots: 7, map: 'Aléatoire', solo: true, uid: String(m.uid).slice(0, 24), dur: null, winner: null }); stats.recent = stats.recent.slice(0, 150); return; }
+  if (m.t === 'end') {
+    const u = touch(m.uid, m.name, false); if (!u) return; const dur = Math.max(0, Math.min(6 * 3600, +m.dur || 0)), win = m.res === 'victory';
+    u.p += dur; stats.playT += dur; stats.ends++; today().playT = (today().playT || 0) + dur; if (win) { u.w++; stats.wins++; }
+    if (m.civ === 'orcs' || m.civ === 'chevaliers') stats.civs[m.civ] = (stats.civs[m.civ] || 0) + 1;
+    if (m.mode === 'solo') { const g = stats.recent.find(x => x.solo && x.uid === String(m.uid).slice(0, 24) && x.dur == null); if (g) { g.dur = dur; g.winner = win ? (u.n || 'Joueur') : 'un bot'; } }
+  }
 }
 async function saveStats() {
   const d = day(); for (const k in stats.visitors) if (stats.visitors[k] !== d) delete stats.visitors[k];
@@ -73,6 +97,10 @@ table{width:100%;border-collapse:collapse;background:#1f2530;border-radius:10px;
 <h2>14 derniers jours</h2><table><tr><th>Jour</th><th>Ouvertures</th><th>Visiteurs</th><th>Parties</th><th>Joueurs</th></tr>${days}</table>
 </body></html>`;
 }
+function liveInfo() {
+  const L = [...rooms.values()].map(r => ({ code: r.code, state: r.started ? (r.G && r.G.phase === 'spawn' ? 'placement' : 'en jeu') : (r.pub ? 'carte proposée' : 'salon privé'), names: r.clients.map(c => c.name), min: r.started && r.G ? Math.round(r.G.playT / 60) + ' min' : '–' })).filter(r => r.names.length || r.state === 'en jeu');
+  L.online = online(); L.started = [...rooms.values()].filter(r => r.started).length; return L;
+}
 function adminOk(req) {
   const key = process.env.ADMIN_KEY; if (!key) return false;
   const m = /^Basic (.+)$/.exec(req.headers.authorization || ''); if (!m) return false;
@@ -87,7 +115,7 @@ function adminOk(req) {
 let bundle = null;
 function getBundle() {
   if (!bundle) {
-    const data = require('child_process').execSync('tar czf - server.js engine.js package.json public private', { cwd: __dirname, maxBuffer: 64 << 20 });
+    const data = require('child_process').execSync('tar czf - server.js engine.js admin_page.js package.json public private', { cwd: __dirname, maxBuffer: 64 << 20 });
     bundle = { data, ver: process.env.RENDER_GIT_COMMIT || crypto.createHash('sha1').update(data).digest('hex') };
   }
   return bundle;
@@ -194,12 +222,13 @@ const server = http.createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200); res.end('ok'); return; }
   const route = req.url.split('?')[0];
   if (route.startsWith('/hx-deploy/')) { deployRoute(req, res, route); return; }
+  if (route === '/hx-ev' && req.method === 'POST') { let body = ''; req.on('data', d => { body += d; if (body.length > 2000) req.destroy(); }); req.on('end', () => { try { onEvent(JSON.parse(body)); } catch (e) {} res.writeHead(204); res.end(); }); return; }
   if (route === '/hx-health') { res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' }); res.end('hexaume'); return; } // reconnaissance du vrai serveur de jeu
   if (route === '/admin' || route === '/admin/jeu') {
     if (!process.env.ADMIN_KEY) { res.writeHead(404); res.end('Introuvable'); return; }
     if (!adminOk(req)) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Hexaume admin", charset="UTF-8"' }); res.end('Accès réservé'); return; }
     const head = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' };
-    if (route === '/admin') { res.writeHead(200, head); res.end(adminPage()); return; }
+    if (route === '/admin') { res.writeHead(200, head); res.end(require('./admin_page.js')(stats, liveInfo())); return; }
     // version test : ressources et armée illimitées, partie solo uniquement (jamais servie sans mot de passe)
     fs.readFile(ADMIN_GAME, (err, data) => { if (err) { res.writeHead(500); res.end('admin.html manquant'); return; } res.writeHead(200, head); res.end(data); });
     return;
@@ -340,6 +369,8 @@ function startRoom(r) {
   r.rec = { at: Date.now(), humans: names, bots: nb, map: (map ? TC.MAPS[map].name : 'Aléatoire') + (teams ? ` · ${teams} équipes` : ''), pub: r.pub, dur: null, winner: null };
   stats.recent.unshift(r.rec); stats.recent = stats.recent.slice(0, 100);
   stats.games++; stats.players += names.length; today().games++; today().players += names.length;
+  stats.hours[parisHour()]++; const mk = teams ? 'teams' : r.pub ? 'pub' : 'priv'; stats.modes[mk] = (stats.modes[mk] || 0) + 1; const mn = map ? TC.MAPS[map].name : 'Aléatoire'; stats.maps[mn] = (stats.maps[mn] || 0) + 1;
+  for (const c of r.clients) { const u = touch(c.uid, c.name, true); if (u) u.o++; }
 }
 const mapArr = (arr, pid) => arr.map((_, i) => arr[M(i, pid)]);
 const M = (id, pid) => id === pid ? 0 : id === 0 ? pid : id; // vue de chaque joueur : il est toujours le joueur 0
@@ -403,7 +434,7 @@ function broadcast(r, full) {
 
 /* ---------- messages des joueurs ---------- */
 function onMsg(c, m) {
-  if (m.t === 'hello') { c.name = String(m.name || 'Joueur').slice(0, 14) || 'Joueur'; if (TC.badName(c.name)) c.name = 'Joueur'; return; } // pseudos racistes refusés
+  if (m.t === 'hello') { c.name = String(m.name || 'Joueur').slice(0, 14) || 'Joueur'; if (TC.badName(c.name)) c.name = 'Joueur'; c.uid = String(m.uid || '').slice(0, 24); return; } // pseudos racistes refusés
   if (m.t === 'create') { const r = makeRoom(false, !!m.bots); joinRoom(c, r); return; }
   if (m.t === 'join') { const r = rooms.get(String(m.code || '').toUpperCase().trim()); if (!r || r.pub) return sendTo(c, { t: 'err', msg: 'Aucun salon avec ce code.' }); joinRoom(c, r); return; }
   if (m.t === 'offers') { sendTo(c, { t: 'offers', list: offerList(), mine: null }); return; }
