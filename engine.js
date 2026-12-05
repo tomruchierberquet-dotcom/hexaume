@@ -4,7 +4,8 @@ const TC = (() => {
 const CFG = {
   CYCLE: 10, START_TROOPS: 10, START_W: 5, START_S: 5, SPAWN_TIME: 15,
   MIN_CAPTURE: 5, CAPTURE_COST: 5, HEX_TIME: 3.0, NEUTRAL_CAPTURE: 2.5,
-  BATTLE_BASE: 1.0, BATTLE_K: 0.07, BATTLE_RUSH: 15, MIN_BATTLE: 2.5, MIN_BATTLE_PROT: 7, DEMOLISH: 8, MAX_ORDERS: 5, MAX_ATTACKS: 3, TRAITOR_TIME: 90, TRAITOR_MALUS: 0.7,
+  // défense à 0 : la tuile tombe aussitôt (petite attente invisible de 3,5 s derrière une muraille)
+  BATTLE_BASE: 1.0, BATTLE_K: 0.07, BATTLE_RUSH: 15, MIN_BATTLE: 0.3, MIN_BATTLE_PROT: 3.5, DEMOLISH: 8, MAX_ORDERS: 5, MAX_ATTACKS: 3, TRAITOR_TIME: 90, TRAITOR_MALUS: 0.7,
   MAX_LVL: 10, WIN_SHARE: 0.6, CRUSH_MAX: 5, CRUSH_BIG: 30,
   SPAWN_DIST: 2, CAP_BASE: 10, CAP_WHEAT: 10, MIN_GARRISON: 0, // capacité d'armée = 10 + 10 par blé produit /10 s
   GOLEM_POW: 25, GOLEM_ATK: 6, GOLEM_POP: 5, GOLEM_STONE: 10, GOLEM_LVL: 10, // golem : 25 points de vie (défense) mais frappe comme 6
@@ -33,7 +34,7 @@ const SPELL = {
   bolt:   { name: 'Foudre',       lvl: 5,  cost: 35, wheat: 30, cd: 35, range: 99, desc: 'tue la moitié de l’armée d’une tuile ennemie' },
   shield: { name: 'Bulle de protection', lvl: 3, cost: 25, wheat: 40, cd: 0, range: 99, own: true, desc: 'protège une de vos tuiles de la foudre ; se brise sous le plasma ou la bombe' },
   plasma: { name: 'Plasma',       lvl: 10, cost: 50, wheat: 0, cd: 60, range: 99, desc: 'détruit un bâtiment ennemi (sauf QG) et les troupes qui s’y trouvent', delay: 0.6 },
-  atomic: { name: 'I am atomic',  lvl: 10, cost: 200, wheat: 0, cd: 0, range: 99, desc: 'explosion nucléaire : tout est détruit sur 7 tuiles, sauf les QG', delay: 0.4 },
+  atomic: { name: 'I am atomic',  lvl: 10, cost: 200, wheat: 0, cd: 0, range: 99, desc: 'explosion nucléaire : tout est détruit sur 7 tuiles (le château d’un QG résiste, pas ses troupes)', delay: 0.4 },
 };
 const FX = {
   hqProd: L => 1,
@@ -82,9 +83,9 @@ function badName(n) {
   const t = s.replace(/(.)\1+/g, '$1');
   return BAD_NAME.some(w => { const c = w.replace(/(.)\1+/g, '$1'); return s.includes(w) || (c.length >= 4 && t.includes(c)); });
 }
-const BOT_NAMES = ['Valdoria', 'Kessarie', 'Morvane', 'Ostrelie', 'Brisemont', 'Calderra', 'Nordheim', 'Sylvanor', 'Aurelia'];
+const BOT_NAMES = ['Valdoria', 'Kessarie', 'Morvane', 'Ostrelie', 'Brisemont', 'Calderra', 'Nordheim', 'Sylvanor', 'Aurelia', 'Drakmar', 'Elmoria', 'Fendral', 'Grisaval', 'Hautegarde', 'Isembourg', 'Jorvik', 'Karthane', 'Lunebrume', 'Montclair', 'Nevaris', 'Orlengard', 'Pyrenor', 'Quelmont', 'Rochenoire', 'Saintval', 'Tervanne', 'Ulmerion', 'Valombre', 'Westmark', 'Ysandre', 'Zephyria', 'Arkenval', 'Boisdormant', 'Corvenne', 'Dunhallow', 'Escarlate', 'Faucombe', 'Glaceval', 'Hérimont', 'Ivrenne', 'Kalmor', 'Lormont', 'Mirevale', 'Noirsang', 'Orbelune', 'Pierrefeu', 'Ravenmoor', 'Sombreval', 'Thalmyr', 'Vermandie'];
 // pseudos façon vrais joueurs : la moitié des bots en prend un
-const PLAYER_NAMES = ['lucas75', 'Nathan', 'DarkNinja', 'mathis2009', 'Kenzo', 'leab', 'TomLeRoi', 'enzo13', 'Chloé', 'rayan93', 'Jules', 'MaxouGamer', 'Inès', 'NoahFR', 'yanis', 'Paulo', 'sarahd', 'HugoLyon', 'kevin59', 'Ethan', 'mehdi92', 'LouLou', 'theomrt', 'Gabin', 'zoe31', 'BigBoss', 'adam', 'Nono', 'LouisBzh', 'Camille'];
+const PLAYER_NAMES = ['lucas75', 'Nathan', 'DarkNinja', 'mathis2009', 'Kenzo', 'leab', 'TomLeRoi', 'enzo13', 'Chloé', 'rayan93', 'Jules', 'MaxouGamer', 'Inès', 'NoahFR', 'yanis', 'Paulo', 'sarahd', 'HugoLyon', 'kevin59', 'Ethan', 'mehdi92', 'LouLou', 'theomrt', 'Gabin', 'zoe31', 'BigBoss', 'adam', 'Nono', 'LouisBzh', 'Camille', 'Arthur', 'Léo', 'Raphaël', 'Timéo', 'sacha', 'Liam', 'Nolan', 'evan44', 'Malo', 'Romain', 'Clément', 'Baptiste', 'Quentin', 'Antoine', 'alexis', 'Julien', 'Maxime', 'Kylian', 'Mattéo', 'Axel', 'Robin', 'victor', 'Mael', 'Noé', 'Thibault', 'Bastien', 'Florian', 'Damien', 'Kevin', 'Dylan', 'Emma', 'Jade', 'Louise', 'Alice', 'Lina', 'Rose', 'Anna', 'Mila', 'Léna', 'Manon', 'Juliette', 'Clara', 'Lucie', 'Océane', 'Eva', 'Romane', 'Lola', 'Sofia', 'nina', 'Agathe', 'Margaux', 'Pauline', 'Laura', 'Marie', 'Julie', 'Elsa', 'Maëlys', 'Yasmine', 'Sarah', 'Amandine', 'Gandalf', 'Toto', 'Kiki', 'Didou', 'Zizou', 'Poulpe', 'Chocapic', 'Biscotte', 'Flamby', 'Nounours', 'Pikachu59', 'LeChat', 'Patate', 'Croissant', 'Tartiflette', 'Raclette', 'Nutella', 'Brioche', 'Cookie', 'Mojito', 'xKiller', 'ShadowFR', 'DragonMaster', 'Sniper77', 'NightWolf', 'IronFist', 'Blaze', 'Storm', 'Viking', 'Spartan', 'Samouraï', 'Ninja62', 'GhostRider', 'Phoenix', 'Titan', 'Kraken', 'Loup', 'Faucon', 'Renard', 'Ours', 'jeje', 'fifou', 'titi', 'momo', 'juju', 'loulou', 'bibi', 'dede', 'nono33', 'gigi', 'papy', 'tonton', 'chef', 'boss13', 'roi', 'captain', 'pro', 'noob', 'gg', 'mimi'];
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -1324,13 +1325,14 @@ function step(G, dt) {
   }
   if (G.strikes && G.strikes.length) {
     for (const k of G.strikes) if (G.t >= k.at && k.atomic) {
-      // explosion nucléaire : bâtiments, garnisons, assauts et colonnes rasés sur la tuile et ses 6 voisines (les QG résistent)
+      // explosion nucléaire : bâtiments, garnisons, assauts et colonnes rasés sur la tuile et ses 6 voisines
+      // (le château d'un QG tient debout, mais les troupes à l'intérieur meurent)
       const c = G.tiles[k.tile]; let killed = 0;
       for (const t of G.tiles) {
-        if (hexDist(t, c) > 1 || t.type === 'eau' || (t.b && t.b.t === 'hq')) continue;
+        if (hexDist(t, c) > 1 || t.type === 'eau') continue;
         if (t.bub != null) { delete t.bub; emit(G, { type: 'bubPop', tile: t.id }); noteTo(G, t.owner, 'Votre bulle a encaissé la bombe et s\'est brisée', 'warn', t.id); continue; }
         killed += t.troops + t.golems; if (t.siege) killed += t.siege.n + t.siege.g;
-        if (t.b) { dropRalliesTo(G, t, -1); t.b = null; }
+        if (t.b && t.b.t !== 'hq') { dropRalliesTo(G, t, -1); t.b = null; }
         t.troops = 0; t.lancers = 0; t.golems = 0; t.mages = 0; t.hurt = 0; t.siege = null;
         for (const r of G.regs) if (!r.done && regTile(G, r) === t) { killed += r.n + r.g; r.done = true; }
       }
@@ -1714,7 +1716,7 @@ function botConsolidate(G, p, ctx) {
   }
 }
 
-return { arrive, badName, CIVS, setCiv, ARMY_TIERS, armyAtk, MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
+return { slowAt, arrive, badName, CIVS, setCiv, ARMY_TIERS, armyAtk, MAPS, MAP_KEYS, genMap, HEAVY_CD, armyOf, atkOf, hpOf, canBuyMage, buyMage, canDemolish, demolish, wallPass, SPELL, canCast, cast, canBuyPotion, buyPotion, spellLevel, spellReady, CFG, HEX, SQ3, DIRS, TERRAIN, BLD, FX, DIFF, COLORS, hexDist, pathTo, power, ratioAmount, createGame, step, chooseSpawn, validSpawn, startPlay,
   reach, send, defense, zoneBastion, econ, build, canBuild, canPlace, upgrade, canUpgrade, upgradable, upCost, afford, botThink,
   terrainName, BIOME, seaLinked, allied, isTraitor, proposeAlly, answerAlly, breakAlly, setRally, activeOrders, activeAttacks, canOrder, newOrder, isCoast };
 })();
